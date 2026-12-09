@@ -65,7 +65,7 @@ class BinocularIntegration:
         # update epoch_iter_to load
         self.engine.update_epoch_iter_to_load()
 
-        # update target layers
+        # # update target layers
         self.update_target_layers()
 
         # set up output directories
@@ -347,8 +347,8 @@ class BinocularIntegration:
         self, inputs: NestedTensor, gray: Float[Tensor, "B C H W"]
     ):
         """
-        compute mono_left, mono_right, and binocular responses, spatially averaged across Height
-        and Width axis.
+        compute mono_left, mono_right, and binocular responses, spatially averaged
+        across Height and Width axis.
 
         activation_left = activation(L, gray)
         activation_right = activation(gray, R)
@@ -390,21 +390,22 @@ class BinocularIntegration:
 
         return mono_left_resp, mono_right_resp, bino_resp
 
-    def _bino_sum_and_mul_resp_spatial_avg(
+    def _bino_sum_and_prod_resp_spatial_avg(
         self, inputs: NestedTensor, gray: Float[Tensor, "B C H W"]
     ):
         """
         compute binocular summation (mono_left + mono_right) and
-        binocular multiplication (mono_left * mono_right)
+        binocular prodcut (mono_left * mono_right)
 
         """
 
+        # baseline response: response to gray images
         baseline = self._forward(self.replace_inputs(inputs, gray, closed_eye="both"))
 
         # allocate buffer
         mono_left_resp: dict[str, Tensor] = {}
         bino_sum_resp: dict[str, Tensor] = {}
-        bino_mul_resp: dict[str, Tensor] = {}
+        bino_prod_resp: dict[str, Tensor] = {}
 
         # define sink function used in the hooking process for computing bino_sum and bino_mul
         def sink_left(layer_name: str, output: Tensor):
@@ -421,14 +422,14 @@ class BinocularIntegration:
 
             # compute bino_sum and bino_mul, spatially averaged across H and W axis
             bino_sum_resp[layer_name] = (mono_left + mono_right).mean(dim=(-2, -1))
-            bino_mul_resp[layer_name] = (mono_left * mono_right).mean(dim=(-2, -1))
+            bino_prod_resp[layer_name] = (mono_left * mono_right).mean(dim=(-2, -1))
 
         self._run(
             self.replace_inputs(inputs, gray, closed_eye="right"), sink_left
         )  # mono_left_resp
         self._run(self.replace_inputs(inputs, gray, closed_eye="left"), sink_right)
 
-        return bino_sum_resp, bino_mul_resp
+        return bino_sum_resp, bino_prod_resp
 
     def _baseline_and_bino_sum_resp(
         self, inputs: NestedTensor, gray: Float[Tensor, "B C H W"]
@@ -456,7 +457,10 @@ class BinocularIntegration:
                     output.float() - baseline[layer_name]
                 )  # new activation tensor
             else:
-                bino_sum_resp[layer_name].add_(output).sub_(baseline[layer_name])
+                # bino_sum_resp[layer_name].add_(output).sub_(baseline[layer_name])
+                bino_sum_resp[layer_name].add_(output).sub_(
+                    baseline[layer_name]
+                )  # .relu_()
 
         for closed_eye in ("left", "right"):
             self._run(self.replace_inputs(inputs, gray, closed_eye), sink)
@@ -482,33 +486,17 @@ class BinocularIntegration:
         integration_ratio: dict[str, Tensor] = {}
         # integration_count: dict[str, Tensor] = {}
 
-        # def sink(layer_name: str, output: Tensor):
-        #     bino_sum_layer = bino_sum_resp[
-        #         layer_name
-        #     ]  # binocular summation: mono_left + mono_right
-        #     bino_resp_layer = output.float() - baseline[layer_name]  # binocular resp
-
-        #     delta = bino_resp_layer - bino_sum_layer
-        #     den = bino_resp_layer.abs_().add_(bino_sum_layer.abs_()).add_(self.TOL)
-        #     # ratio = delta.abs_().div_(den)
-        #     ratio = delta.div_(den)
-
-        #     integration_ratio[layer_name] = ratio.sum(dim=0)
-        #     integration_count[layer_name] = (ratio > thresh).sum(
-        #         dim=0, dtype=torch.float32
-        #     )
-
         def sink(layer_name: str, output: Tensor):
             bino_sum_layer = bino_sum_resp[
                 layer_name
             ]  # binocular summation: mono_left + mono_right
-            bino_resp_layer = output.float() - baseline[layer_name]  # binocular resp
+            bino_resp_layer = (
+                output.float() - baseline[layer_name]
+            ).relu_()  # binocular resp
 
-            delta = bino_resp_layer.abs_() - bino_sum_layer.abs_()
-            den = bino_resp_layer.add_(bino_sum_layer).add_(
-                self.TOL
-            )  # here, bino_resp_layer and bino_sum_layer are
-            # absolute by .abs_() from the previous step
+            # delta = bino_resp_layer.abs_() - bino_sum_layer.abs_()
+            delta = bino_resp_layer - bino_sum_layer
+            den = bino_resp_layer.add_(bino_sum_layer).add_(self.TOL)
             ratio = delta.div_(den)
 
             integration_ratio[layer_name] = ratio.sum(dim=0)
@@ -519,6 +507,62 @@ class BinocularIntegration:
         self._run(inputs, sink)
 
         return integration_ratio  # , integration_count
+
+    def _bino_and_energy_model_resp_spatial_avg(
+        self, inputs: NestedTensor, gray: Float[Tensor, "B C H W"]
+    ):
+        """
+        compute binocular response, binocular-sum-relu (relu(mono_left + mono_right))
+        and the energy-model-binocular-response (response
+        according to the standard binocular energy model):
+
+        energy_resp = (relu(mono_left + mono_right))**2
+
+        """
+
+        # baseline response: response to gray images
+        baseline = self._forward(self.replace_inputs(inputs, gray, closed_eye="both"))
+
+        # allocate buffer
+        bino_resp: dict[str, Tensor] = {}
+        mono_left_resp: dict[str, Tensor] = {}
+        bino_sum_relu_resp: dict[str, Tensor] = {}
+        energy_resp: dict[str, Tensor] = {}
+
+        # define a "sink" function used in the hooking process for computing bino_resp
+        def sink_bino(layer_name: str, output: Tensor):
+            bino_resp[layer_name] = (
+                (output.float() - baseline[layer_name]).relu_().mean(dim=(-2, -1))
+            )
+
+        # define a "sink" function used in the hooking process for computing linear and energy_resp
+        def sink_left(layer_name: str, output: Tensor):
+            mono_left_resp[layer_name] = output.float() - baseline[layer_name]
+
+        def sink_energy(layer_name: str, output: Tensor):
+
+            # compute binocular sum
+            bino_sum_relu = (
+                mono_left_resp.pop(layer_name)
+                .add_(output)
+                .sub_(baseline[layer_name])
+                .relu_()
+            )  # mono_left + mono_right
+            bino_sum_relu_resp[layer_name] = bino_sum_relu.mean(
+                dim=(-2, -1)
+            )  # average across (H, W)
+
+            # compute binocular response according to BEM, then average across (H, W)
+            energy_resp[layer_name] = bino_sum_relu.square_().mean(dim=(-2, -1))
+
+        # run bino_resp
+        self._run(inputs, sink_bino)
+
+        # run bino_sum_resp and energy_resp
+        self._run(self.replace_inputs(inputs, gray, closed_eye="right"), sink_left)
+        self._run(self.replace_inputs(inputs, gray, closed_eye="left"), sink_energy)
+
+        return bino_resp, bino_sum_relu_resp, energy_resp
 
     @staticmethod
     def _to_cpu(
@@ -631,16 +675,16 @@ class BinocularIntegration:
         torch.save(bino_resp, f"{self.bi_dir}/bino_resp.pt")
 
     @torch.inference_mode()
-    def compute_bino_sum_and_bino_mul_spatial_avg(self, dataloader):
+    def compute_bino_sum_and_bino_prod_spatial_avg(self, dataloader):
         """
-        Compute binocular summation and binocular multiplication.
+        Compute binocular summation and binocular product.
         Because it takes a lot of memory, it's better to average
         spatially along Height and Width dimension
 
         """
 
         bino_sum_resp: dict[str, list[Tensor]] = {}
-        bino_mul_resp: dict[str, list[Tensor]] = {}
+        bino_prod_resp: dict[str, list[Tensor]] = {}
 
         with self._hooks_registered():
             for inputs in tqdm(dataloader):
@@ -652,20 +696,20 @@ class BinocularIntegration:
                 gray = self._get_gray(inputs.left)
 
                 # compute monocular and binocular responses
-                bino_sum, bino_mul = self._bino_sum_and_mul_resp_spatial_avg(
+                bino_sum, bino_prod = self._bino_sum_and_prod_resp_spatial_avg(
                     inputs, gray
                 )
 
                 # move this batch to CPU and store it
                 for layer_name, act in bino_sum.items():
                     bino_sum_resp.setdefault(layer_name, []).append(act.cpu())
-                    bino_mul_resp.setdefault(layer_name, []).append(
-                        bino_mul[layer_name].cpu()
+                    bino_prod_resp.setdefault(layer_name, []).append(
+                        bino_prod[layer_name].cpu()
                     )
 
                 del (
                     bino_sum,
-                    bino_mul,
+                    bino_prod,
                 )  # free GPU memory before the next batch
 
         # concatenate batches along the sample dimension
@@ -675,11 +719,11 @@ class BinocularIntegration:
             }
 
         bino_sum_resp = concat(bino_sum_resp)
-        bino_mul_resp = concat(bino_mul_resp)
+        bino_prod_resp = concat(bino_prod_resp)
 
         # save data:
         torch.save(bino_sum_resp, f"{self.bi_dir}/bino_sum_resp.pt")
-        torch.save(bino_mul_resp, f"{self.bi_dir}/bino_mul_resp.pt")
+        torch.save(bino_prod_resp, f"{self.bi_dir}/bino_mul_resp.pt")
 
     @torch.inference_mode()
     def compute_bino_integration(self, dataloader):
@@ -734,6 +778,54 @@ class BinocularIntegration:
         # save data
         torch.save(integration_ratio, f"{self.bi_dir}/bino_integration_ratio.pt")
         # torch.save(integration_count, f"{self.bi_dir}/bino_integration_count.pt")
+
+    @torch.inference_mode()
+    def compute_bino_and_energy_resp_spatial_avg(self, dataloader):
+
+        bino_resp: dict[str, list[Tensor]] = {}
+        bino_sum_relu_resp: dict[str, list[Tensor]] = {}
+        energy_resp: dict[str, list[Tensor]] = {}
+
+        with self._hooks_registered():
+            for inputs in tqdm(dataloader):
+
+                # move input to gpu
+                inputs = self.engine._to_device(inputs)
+
+                # make gray images
+                gray = self._get_gray(inputs.left)
+
+                # compute binocular, linear-sum, and energy response
+                bino, bino_sum_relu, energy = (
+                    self._bino_and_energy_model_resp_spatial_avg(inputs, gray)
+                )
+
+                # move this batch to cpu and store it
+                for layer_name, act in bino.items():
+                    bino_resp.setdefault(layer_name, []).append(act.cpu())
+                    bino_sum_relu_resp.setdefault(layer_name, []).append(
+                        bino_sum_relu[layer_name].cpu()
+                    )
+                    energy_resp.setdefault(layer_name, []).append(
+                        energy[layer_name].cpu()
+                    )
+
+                del bino, bino_sum_relu, energy  # free gpu memory before the next batch
+
+        # concatenate batches along the sample dimension
+        def concat(store: dict[str, list[Tensor]]) -> dict[str, Tensor]:
+            return {
+                layer_name: torch.cat(acts, dim=0) for layer_name, acts in store.items()
+            }
+
+        bino_resp = concat(bino_resp)
+        bino_sum_relu_resp = concat(bino_sum_relu_resp)
+        energy_resp = concat(energy_resp)
+
+        # save data:
+        torch.save(bino_resp, f"{self.bi_dir}/bino_resp.pt")
+        torch.save(bino_sum_relu_resp, f"{self.bi_dir}/bino_sum_relu_resp.pt")
+        torch.save(energy_resp, f"{self.bi_dir}/bino_energy_model_resp.pt")
 
     def _plotLine_correlation(self, ax, corr_x_vs_y, subtitle):
 
@@ -802,10 +894,10 @@ class BinocularIntegration:
         mono_right_resp = torch.load(filename, map_location="cpu")
         filename = f"{self.bi_dir}/bino_resp.pt"
         bino_resp = torch.load(filename, map_location="cpu")
-        filename = f"{self.bi_dir}/bino_sum_resp.pt"
-        bino_sum_resp = torch.load(filename, map_location="cpu")
-        filename = f"{self.bi_dir}/bino_mul_resp.pt"
-        bino_mul_resp = torch.load(filename, map_location="cpu")
+        filename = f"{self.bi_dir}/bino_sum_relu_resp.pt"
+        bino_sum_relu_resp = torch.load(filename, map_location="cpu")
+        filename = f"{self.bi_dir}/bino_energy_model_resp.pt"
+        bino_energy_resp = torch.load(filename, map_location="cpu")
 
         # compute correlation
         def corr_xy(
@@ -823,7 +915,7 @@ class BinocularIntegration:
 
         # compute correlation
         corr_sum_vs_bino: dict[str, Tensor] = {}
-        corr_mul_vs_bino: dict[str, Tensor] = {}
+        corr_energy_vs_bino: dict[str, Tensor] = {}
         corr_left_vs_right: dict[str, Tensor] = {}
         for layer_name, bino in bino_resp.items():
 
@@ -831,26 +923,26 @@ class BinocularIntegration:
             y = bino.reshape(B, -1)
 
             # binocular summation vs binocular resp
-            x = bino_sum_resp[layer_name].reshape(B, -1)
+            x = bino_sum_relu_resp[layer_name].reshape(B, -1)
             corr = corr_xy(x, y)
             corr_sum_vs_bino[layer_name] = corr
 
-            # binocular multiplication vs binocular resp
-            x = bino_mul_resp[layer_name].reshape(B, -1)
+            # binocular-energy-model vs binocular resp
+            x = bino_energy_resp[layer_name].reshape(B, -1)
             corr = corr_xy(x, y)
-            corr_mul_vs_bino[layer_name] = corr
+            corr_energy_vs_bino[layer_name] = corr
 
             # mono_left vs mono_right
-            x = mono_left_resp[layer_name].reshape(B, -1)
-            y = mono_right_resp[layer_name].reshape(B, -1)
-            corr = corr_xy(x, y)
-            corr_left_vs_right[layer_name] = corr
+            # x = mono_left_resp[layer_name].reshape(B, -1)
+            # y = mono_right_resp[layer_name].reshape(B, -1)
+            # corr = corr_xy(x, y)
+            # corr_left_vs_right[layer_name] = corr
 
         sns.set_theme()
         sns.set_theme(context="paper", style="white", font_scale=2, palette="deep")
 
-        figsize = (12, 18)
-        n_row = 3
+        figsize = (12, 12)
+        n_row = 2
         n_col = 1
 
         fig, axes = plt.subplots(
@@ -870,11 +962,15 @@ class BinocularIntegration:
 
         plt.subplots_adjust(wspace=0.2, hspace=0.3)
 
-        self._plotLine_correlation(axes[0], corr_mul_vs_bino, "bino_mul vs bino_resp")
-        self._plotLine_correlation(axes[1], corr_sum_vs_bino, "bino_sum vs bino_resp")
         self._plotLine_correlation(
-            axes[2], corr_left_vs_right, "mono_left_resp vs mono_right_resp"
+            axes[0], corr_energy_vs_bino, "bino_energy vs bino_resp"
         )
+        self._plotLine_correlation(
+            axes[1], corr_sum_vs_bino, "bino_sum_relu vs bino_resp"
+        )
+        # self._plotLine_correlation(
+        #     axes[2], corr_left_vs_right, "mono_left_resp vs mono_right_resp"
+        # )
 
         # save figure
         if save_flag == 1:
@@ -884,16 +980,124 @@ class BinocularIntegration:
                 bbox_inches="tight",
             )
 
+    def _plotLine_correlation_all(
+        self, ax, corr_x_vs_y_mean, corr_x_vs_y_sem, subtitle, colors, labels
+    ):
+
+        if self.model_name == "BNN":
+            x = list(range(3, 5))
+            x_low = 3
+            x_up = 5
+            x_step = 1
+        else:  # GC-Net variants
+            x = list(range(19, 38))
+            x_low = 19
+            x_up = 38
+            x_step = 2
+        y_low = -1.0
+        y_up = 1.05
+        y_step = 0.25
+
+        # binocular correlation between left and right stream here
+        # makes sense only for "concat" and "sum_diff" interactions
+        # because the left and right streams are not explicitly integrated
+        # by correlation like those in BEM and CMM
+        # interactions = ["default", "sum_diff"]
+        interactions = self.config.interactions
+        for i, interaction in enumerate(interactions):
+
+            # bino_mul vs bino_resp
+            mean = corr_x_vs_y_mean[interaction]
+            err = corr_x_vs_y_sem[interaction]
+            ax.plot(
+                x,
+                mean,
+                "-o",
+                linewidth=2,
+                markersize=12,
+                color=colors[i],
+                label=labels[i],
+            )
+            ax.fill_between(
+                x,
+                mean - err,
+                mean + err,
+                color=colors[i],
+                alpha=0.2,
+            )
+            # plot reference line
+            ax.hlines(
+                [0.0],
+                xmin=x_low - 1,
+                xmax=x_up,
+                colors="red",
+                linestyles="--",
+                linewidth=3,
+            )
+
+            ax.set_xticks(np.round(np.arange(x_low, x_up, x_step), 2))
+            ax.set_xticklabels(np.round(np.arange(x_low, x_up, x_step), 2))
+            ax.set_yticks(np.round(np.arange(y_low, y_up, y_step), 2))
+            ax.set_yticklabels(np.round(np.arange(y_low, y_up, y_step), 2))
+
+            # title
+            ax.set_title(subtitle)
+
+            ax.set_xlim(x_low - 1, x_up)
+            ax.set_ylim(y_low, y_up)
+
+            # legend
+            ax.legend(
+                loc="lower right",
+                fontsize=16,
+                frameon=True,
+            )
+
+            # Hide the right and top spines
+            ax.spines["right"].set_visible(False)
+            ax.spines["top"].set_visible(False)
+
+            # Only show ticks on the left and bottom spines
+            ax.yaxis.set_ticks_position("left")
+            ax.xaxis.set_ticks_position("bottom")
+
     def plotLine_bino_correlation_all_interactions(self, save_flag: bool = True):
 
-        # load data
-        integration_mean_all: dict[str, np.ndarray] = {}
-        integration_std_all: dict[str, np.ndarray] = {}
-        for interaction in self.config.interactions:
-            mean_seeds = np.empty(
+        # binocular correlation between left and right stream here
+        # makes sense only for "concat" and "sum_diff" interactions
+        # because the left and right streams are not explicitly integrated
+        # by correlation like those in BEM and CMM
+
+        # compute correlation
+        def corr_xy(
+            x: Float[Tensor, "B n_var"], y: Float[Tensor, "B n_var"], eps: float = 1e-8
+        ) -> Float[Tensor, "n_var"]:
+
+            # mean-center
+            x = x - x.mean(dim=0, keepdim=True)
+            y = y - y.mean(dim=0, keepdim=True)
+            cov = (x * y).sum(dim=0) / (
+                x.pow(2).sum(dim=0).sqrt() * y.pow(2).sum(dim=0).sqrt() + eps
+            )
+
+            return cov
+
+        # average across seeds
+        corr_energy_vs_bino_mean_all: dict[str, np.ndarray] = {}
+        corr_energy_vs_bino_sem_all: dict[str, np.ndarray] = {}
+        corr_sum_vs_bino_mean_all: dict[str, np.ndarray] = {}
+        corr_sum_vs_bino_sem_all: dict[str, np.ndarray] = {}
+        corr_left_vs_right_mean_all: dict[str, np.ndarray] = {}
+        corr_left_vs_right_sem_all: dict[str, np.ndarray] = {}
+        # interactions = ["default", "sum_diff"]
+        interactions = self.config.interactions
+        for interaction in interactions:
+            mean_sum_vs_bino_seeds = np.empty(
                 (len(self.config.seed_to_analyse), len(self.target_layers)),
                 dtype=np.float32,
             )
+            mean_energy_vs_bino_seeds = np.empty_like(mean_sum_vs_bino_seeds)
+            mean_left_vs_right_seeds = np.empty_like(mean_sum_vs_bino_seeds)
             for s, seed in enumerate(self.config.seed_to_analyse):
 
                 # interaction = "bem"
@@ -911,39 +1115,70 @@ class BinocularIntegration:
                 # update network configuration and directory addresses
                 self.update_network_config(interaction, seed, epoch2load, iter2load)
 
-                filename = f"{self.bi_dir}/bino_integration_{metric}.pt"
-                data = torch.load(filename, map_location="cpu")
+                # load data
+                filename = f"{self.bi_dir}/mono_left_resp.pt"
+                mono_left_resp = torch.load(filename, map_location="cpu")
+                filename = f"{self.bi_dir}/mono_right_resp.pt"
+                mono_right_resp = torch.load(filename, map_location="cpu")
+                filename = f"{self.bi_dir}/bino_resp.pt"
+                bino_resp = torch.load(filename, map_location="cpu")
+                filename = f"{self.bi_dir}/bino_sum_relu_resp.pt"
+                bino_sum_resp = torch.load(filename, map_location="cpu")
+                filename = f"{self.bi_dir}/bino_energy_model_resp.pt"
+                bino_energy_resp = torch.load(filename, map_location="cpu")
 
-                # pool all convs that belong to the same numbered layer
-                per_layer: dict[int, list[tuple[int, float, float]]] = {}
-                for layer_name, t in data.items():
-                    t = t.flatten()
-                    per_layer.setdefault(self.layer_index_of[layer_name], []).append(
-                        (t.numel(), t.mean().item(), t.var(unbiased=False).item())
-                    )
+                # compute correlation
+                corr_sum_vs_bino = np.empty(len(self.target_layers), dtype=np.float32)
+                corr_energy_vs_bino = np.empty_like(corr_sum_vs_bino)
+                corr_left_vs_right = np.empty_like(corr_sum_vs_bino)
+                for i, (layer_name, bino) in enumerate(bino_resp.items()):
 
-                x, mean = [], []
-                for idx in sorted(per_layer):
-                    parts = per_layer[idx]
-                    n = sum(p[0] for p in parts)
-                    m = sum(p[0] * p[1] for p in parts) / n
-                    x.append(idx)
-                    mean.append(m)
-                x, mean = np.array(x), np.array(mean)
+                    B = bino.shape[0]
+                    y = bino.reshape(B, -1)
+
+                    # binocular summation vs binocular resp
+                    x = bino_sum_resp[layer_name].reshape(B, -1)
+                    corr = corr_xy(x, y)
+                    corr_sum_vs_bino[i] = corr.mean()  # mean across layers
+
+                    # binocular multiplication vs binocular resp
+                    x = bino_energy_resp[layer_name].reshape(B, -1)
+                    corr = corr_xy(x, y)
+                    corr_energy_vs_bino[i] = corr.mean()  # mean across layers
+
+                    # mono_left vs mono_right
+                    x = mono_left_resp[layer_name].reshape(B, -1)
+                    y = mono_right_resp[layer_name].reshape(B, -1)
+                    corr = corr_xy(x, y)
+                    corr_left_vs_right[i] = corr.mean()  # mean across layers
 
                 # move to buffer
-                mean_seeds[s] = mean
+                mean_sum_vs_bino_seeds[s] = corr_sum_vs_bino
+                mean_energy_vs_bino_seeds[s] = corr_energy_vs_bino
+                mean_left_vs_right_seeds[s] = corr_left_vs_right
 
             # for each binocular interaction, average over seeds
-            integration_mean_all[interaction] = mean_seeds.mean(axis=0)
-            integration_std_all[interaction] = sem(mean_seeds, axis=0)
+            corr_sum_vs_bino_mean_all[interaction] = mean_sum_vs_bino_seeds.mean(axis=0)
+            corr_sum_vs_bino_sem_all[interaction] = sem(mean_sum_vs_bino_seeds, axis=0)
+            corr_energy_vs_bino_mean_all[interaction] = mean_energy_vs_bino_seeds.mean(
+                axis=0
+            )
+            corr_energy_vs_bino_sem_all[interaction] = sem(
+                mean_energy_vs_bino_seeds, axis=0
+            )
+            corr_left_vs_right_mean_all[interaction] = mean_left_vs_right_seeds.mean(
+                axis=0
+            )
+            corr_left_vs_right_sem_all[interaction] = sem(
+                mean_left_vs_right_seeds, axis=0
+            )
 
         # plot line
         sns.set_theme()
         sns.set_theme(context="paper", style="white", font_scale=2, palette="deep")
 
-        figsize = (12, 6)
-        n_row = 1
+        figsize = (12, 18)
+        n_row = 3
         n_col = 1
 
         fig, axes = plt.subplots(
@@ -954,84 +1189,49 @@ class BinocularIntegration:
             0.5,
             1.0,
             f"{self.model_name} - all interactions: "
-            f"Binocular integration {metric} across layers",
+            f"Binocular correlation across layers",
             ha="center",
         )
-        fig.text(-0.04, 0.5, f"Integration {metric}", va="center", rotation=90)
+        fig.text(-0.04, 0.5, f"Pearson correlation", va="center", rotation=90)
         fig.text(0.5, -0.04, "Layer", ha="center")
         fig.tight_layout()
 
         plt.subplots_adjust(wspace=0.2, hspace=0.3)
 
+        # colors = ["#333333", "#00CED1"]
+        # labels = ["Concat", "Sum Diff"]
         colors = ["#333333", "#6a5acd", "#B22222", "#00CED1"]
         labels = ["Concat", "BEM", "CMM", "Sum Diff"]
 
-        for i, interaction in enumerate(self.config.interactions):
-            mean = integration_mean_all[interaction]
-            err = integration_std_all[interaction]
-            axes.plot(
-                x,
-                mean,
-                "-o",
-                linewidth=2,
-                markersize=12,
-                color=colors[i],
-                label=labels[i],
-                # linestyle=linestyle,
-            )
-            # axes.plot(x, integration_mean, "o", markersize=12, color=colors[0])
-            axes.fill_between(
-                x,
-                mean - err,
-                mean + err,
-                color=colors[i],
-                alpha=0.2,
-            )
-
-        if self.model_name == "BNN":
-            x_low = 3
-            x_up = 5
-            x_step = 1
-        else:  # GC-Net variants
-            x_low = 19
-            x_up = 38
-            x_step = 2
-        y_low = -0.5
-        y_up = 0.51
-        y_step = 0.1
-
-        # plot reference line
-        axes.hlines(
-            [0.0],
-            xmin=x_low - 1,
-            xmax=x_up,
-            colors="red",
-            linestyles="--",
-            linewidth=3,
+        # bino_mul vs bino_resp
+        self._plotLine_correlation_all(
+            axes[0],
+            corr_energy_vs_bino_mean_all,
+            corr_energy_vs_bino_sem_all,
+            subtitle="bino_energy_vs_bino_resp",
+            colors=colors,
+            labels=labels,
         )
 
-        axes.set_xticks(np.round(np.arange(x_low, x_up, x_step), 2))
-        axes.set_xticklabels(np.round(np.arange(x_low, x_up, x_step), 2))
-        axes.set_yticks(np.round(np.arange(y_low, y_up, y_step), 2))
-        axes.set_yticklabels(np.round(np.arange(y_low, y_up, y_step), 2))
-
-        axes.set_xlim(x_low - 1, x_up)
-        axes.set_ylim(y_low, y_up)
-
-        # legend
-        plt.legend(
-            loc="upper right",
-            fontsize=16,
-            frameon=True,
+        # bino_sum vs bino_resp
+        self._plotLine_correlation_all(
+            axes[1],
+            corr_sum_vs_bino_mean_all,
+            corr_sum_vs_bino_sem_all,
+            subtitle="bino_sum_vs_bino_resp",
+            colors=colors,
+            labels=labels,
         )
 
-        # Hide the right and top spines
-        axes.spines["right"].set_visible(False)
-        axes.spines["top"].set_visible(False)
-
-        # Only show ticks on the left and bottom spines
-        axes.yaxis.set_ticks_position("left")
-        axes.xaxis.set_ticks_position("bottom")
+        # mono_left vs mono_right
+        self._plotLine_correlation_all(
+            axes[2],
+            corr_left_vs_right_mean_all,
+            corr_left_vs_right_sem_all,
+            subtitle="mono_left_vs_mono_right",
+            colors=colors,
+            labels=labels,
+        )
 
         # save figure
         if save_flag == 1:
@@ -1040,7 +1240,7 @@ class BinocularIntegration:
                 os.makedirs(save_dir, exist_ok=True)
 
             fig.savefig(
-                f"{save_dir}/bino_integration_{metric}_all_interactions.pdf",
+                f"{save_dir}/bino_correlation_all_interactions.pdf",
                 dpi=600,
                 bbox_inches="tight",
             )
@@ -1081,13 +1281,20 @@ class BinocularIntegration:
             idx = torch.randint(
                 0, x.numel(), (n_points,), generator=g
             )  # no huge randperm
-            x, y = x[idx].numpy(), y[idx].numpy()
+            x = x[idx].numpy()
+            y = y[idx].numpy()
+
+            # z-score
+            eps = 1e-8
+            x = (x - x.mean()) / (x.std() + eps)
+            y = (y - y.mean()) / (y.std() + eps)
 
             ax.scatter(x, y, s=2, c="k", alpha=0.3, linewidths=0, rasterized=True)
             ax.set_aspect("equal")
 
             # data-driven, symmetric limits (ignore extreme outliers)
-            lim = np.percentile(np.abs(np.concatenate([x, y])), 99.9)
+            # lim = np.percentile(np.abs(np.concatenate([x, y])), 99.9)
+            lim = 3.05
             ax.set_xlim(-lim, lim)
             ax.set_ylim(-lim, lim)
 
@@ -1136,10 +1343,10 @@ class BinocularIntegration:
         mono_right_resp = torch.load(filename, map_location="cpu")
         filename = f"{self.bi_dir}/bino_resp.pt"
         bino_resp = torch.load(filename, map_location="cpu")
-        filename = f"{self.bi_dir}/bino_sum_resp.pt"
+        filename = f"{self.bi_dir}/bino_sum_relu_resp.pt"
         bino_sum_resp = torch.load(filename, map_location="cpu")
-        filename = f"{self.bi_dir}/bino_mul_resp.pt"
-        bino_mul_resp = torch.load(filename, map_location="cpu")
+        filename = f"{self.bi_dir}/bino_energy_model_resp.pt"
+        bino_energy_resp = torch.load(filename, map_location="cpu")
 
         # mono_left vs mono_right
         self._plotScatter_correlation(
@@ -1154,10 +1361,10 @@ class BinocularIntegration:
 
         # bino_mul vs bino_resp
         self._plotScatter_correlation(
-            resp_x=bino_mul_resp,
+            resp_x=bino_energy_resp,
             resp_y=bino_resp,
-            title="bino_mul_resp_vs_bino_resp",
-            xlabel="bino_mul_resp",
+            title="bino_energy_resp_vs_bino_resp",
+            xlabel="bino_energy_resp",
             ylabel="bino_resp",
             n_points=n_points,
             save_flag=save_flag,
@@ -1304,7 +1511,7 @@ class BinocularIntegration:
 
         # load data
         integration_mean_all: dict[str, np.ndarray] = {}
-        integration_std_all: dict[str, np.ndarray] = {}
+        integration_sem_all: dict[str, np.ndarray] = {}
         for interaction in self.config.interactions:
             mean_seeds = np.empty(
                 (len(self.config.seed_to_analyse), len(self.target_layers)),
@@ -1352,7 +1559,7 @@ class BinocularIntegration:
 
             # for each binocular interaction, average over seeds
             integration_mean_all[interaction] = mean_seeds.mean(axis=0)
-            integration_std_all[interaction] = sem(mean_seeds, axis=0)
+            integration_sem_all[interaction] = sem(mean_seeds, axis=0)
 
         # plot line
         sns.set_theme()
@@ -1384,7 +1591,7 @@ class BinocularIntegration:
 
         for i, interaction in enumerate(self.config.interactions):
             mean = integration_mean_all[interaction]
-            err = integration_std_all[interaction]
+            err = integration_sem_all[interaction]
             axes.plot(
                 x,
                 mean,
@@ -1460,3 +1667,6 @@ class BinocularIntegration:
                 dpi=600,
                 bbox_inches="tight",
             )
+
+
+# %%

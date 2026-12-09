@@ -80,7 +80,6 @@ def _init_noise(
 
     Returns noise: [B, *shape]
 
-
     """
 
     noise = (
@@ -2638,28 +2637,7 @@ class ActivationMaximization:
                     gf, af = self.input_gradient(fast, x, ch)
                     rep[f"fast_vs_generic_act{tag}"] = rel(af, aa)
                     rep[f"fast_vs_generic_grad{tag}"] = rel(gf, gg)
-                # if k == 0:
-                #     try:
-                #         from captum.attr import NeuronGradient
 
-                #         class _Wrap(nn.Module):
-                #             def __init__(self, t):
-                #                 super().__init__()
-                #                 self.t, self.tap = t, nn.Identity()
-
-                #             def forward(self, im):
-                #                 return self.tap(
-                #                     self.t(im, ch[: im.shape[0]]).view(-1, 1)
-                #                 )
-
-                #         wrap = _Wrap(generic)
-                #         xc = x[:1].clone().requires_grad_(True)
-                #         gc = NeuronGradient(wrap, wrap.tap).attribute(
-                #             xc, neuron_selector=0
-                #         )
-                #         rep["captum_vs_autograd"] = rel(gc, gg[:1])
-                #     except ImportError:
-                #         pass
             print(
                 f"sanity: target kind for this layer = "
                 f"{make_target(self.model, layer, self.config_am, normalizer, 0).kind}"
@@ -2720,7 +2698,7 @@ class ActivationMaximization:
 
     def plot_layer(
         self,
-        name,
+        layer_name,
         result,
         path=None,
         rows_per_page=6,
@@ -2747,7 +2725,7 @@ class ActivationMaximization:
             fig.text(
                 0.5,
                 0.98,
-                f'{self.model_name} - {self.config.binocular_interaction} - {name}: call {result["call_index"]}; per-eye sensitivity crops'
+                f'{self.model_name} - {self.config.binocular_interaction} - {layer_name}: call {result["call_index"]}; per-eye sensitivity crops'
                 + (
                     "; contrast-normalized"
                     if contrast_norm
@@ -3143,7 +3121,7 @@ class ActivationMaximization:
         y_up = 1.1
         y_step = 0.25
 
-        # plot chance level
+        # plot reference level
         # axes.hlines(
         #     [0.5], xmin=x_low - 1, xmax=x_up, colors="red", linestyles="--", linewidth=3
         # )

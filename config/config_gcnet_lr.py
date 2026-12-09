@@ -9,7 +9,7 @@ class ConfigGCNet(ConfigBase):
 
     model_name: str = "GC_Net_LR"
     binocular_interaction: str = "sum_diff"
-    seed: int = 94750
+    seed: int = 16476
 
     # Preserve physical eye identity throughout
     # the dataset/model pipeline.

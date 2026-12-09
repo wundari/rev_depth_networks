@@ -1382,7 +1382,7 @@ class PGM(RDSAnalysis):
             ha="center",
             fontweight="semibold",
         )
-        fig.text(-0.05, 0.5, "Expected disp [px]", va="center", rotation=90)
+        fig.text(-0.05, 0.5, "Prediction accuracy", va="center", rotation=90)
         fig.text(0.5, -0.04, "Dot density", ha="center")
 
         fig.tight_layout()

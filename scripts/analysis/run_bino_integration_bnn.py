@@ -25,7 +25,7 @@ def main():
     # compute binocular summation and binocular multiplication, spatially
     # average along Height and Width dimension
     # bi.compute_bino_sum_and_bino_mul_spatial_avg(train_loader)
-    bi.plotLine_bino_correlation_interaction()
+    # bi.plotLine_bino_correlation_interaction()
 
     # plot scatter mono_left_resp vs mono_right_resp,
     # bino_mul_resp vs bino_resp,
@@ -38,6 +38,13 @@ def main():
 
     # plot integration averaged across seeds for all interactions
     # bi.plotLine_bino_integration_all_interactions("ratio")
+
+    # compute binocular response, binocular-summation-relu, and binocular_resp_energy_model
+    # bi.compute_bino_and_energy_resp_spatial_avg(train_loader)
+    # bi.plotLine_bino_correlation_interaction()
+
+    # plot integration averaged across seeds for all interactions
+    # bi.plotLine_bino_correlation_all_interactions()
 
 
 # %%
