@@ -8,7 +8,6 @@ from torch.utils.data import default_collate
 
 import numpy as np
 import os
-import glob
 import sys
 import inspect
 import math
@@ -305,9 +304,9 @@ class EngineBase:
             dataset_test = SceneFlowMonkaaDataset(self.datadir, self.config, "test")
 
         loaders = (
-            make_loader(dataset_train, self.config, training=True),
-            make_loader(dataset_validation, self.config, seed_offset=1),
-            make_loader(dataset_test, self.config, seed_offset=2),
+            make_loader(dataset_train, self.config),
+            make_loader(dataset_validation, self.config, split="val", seed_offset=1),
+            make_loader(dataset_test, self.config, split="test", seed_offset=2),
         )
 
         # record which files went into each split
@@ -973,9 +972,10 @@ class EngineBase:
             )
             plt.close(fig)
 
-    def inference_val(self, data_loader_validation):
+    @torch.inference_mode()
+    def inference_val(self, dataloader):
 
-        inputs = next(iter(data_loader_validation))
+        inputs = next(iter(dataloader))
         left = inputs["left"]
         right = inputs["right"]
         disp = inputs["disp"]
@@ -989,7 +989,7 @@ class EngineBase:
         )
         # inference
         self.model.eval()
-        with torch.autocast(device_type=self.config.device, dtype=torch.float16):
+        with torch.autocast(device_type=self.config.device, dtype=torch.bfloat16):
             disp_pred = self.model(input_data)
 
         # visualize output
@@ -1036,3 +1036,162 @@ class EngineBase:
             dpi=600,
             bbox_inches="tight",
         )
+
+    def _save_images_inference(
+        self,
+        inputs,
+        disp_pred: Tensor,
+        disp_target: Tensor,
+        save_folder: Path,
+        filename: str,
+        idx: int,
+        max_images: int = 4,
+    ):
+
+        # n = left.shape[0]
+        # vmin, vmax = -50, 50
+        # fig, axes = plt.subplots(
+        #     nrows=n, ncols=4, figsize=(12, 3 * n), squeeze=False
+        # )
+        # for i in range(n):
+        #     axes[i, 0].imshow(img_left[i].permute(1, 2, 0))
+        #     axes[i, 0].set_title("Left")
+        #     axes[i, 1].imshow(img_right[i].permute(1, 2, 0))
+        #     axes[i, 1].set_title("Right")
+        #     axes[i, 2].imshow(
+        #         prediction[i], cmap="jet", vmin=vmin, vmax=vmax
+        #     )
+        #     axes[i, 2].set_title("Pred. disparity")
+        #     im = axes[i, 3].imshow(
+        #         disp[i], cmap="jet", vmin=vmin, vmax=vmax
+        #     )
+        #     axes[i, 3].set_title("Ground truth")
+        #     for ax in axes[i]:
+        #         ax.axis("off")
+
+        #     l_ax, b_ax, w_ax, h_ax = axes[i, 3].get_position().bounds
+        #     cax = fig.add_axes([l_ax + w_ax + 0.03, b_ax, 0.03, h_ax])
+        #     fig.colorbar(im, cax=cax)
+
+        # fig.savefig(
+        #     f"{save_folder}/{filename}_{idx}.pdf",
+        #     dpi=600,
+        #     bbox_inches="tight",
+        # )
+        # plt.close(fig)
+
+        # Save only a few examples from each batch.
+        n = min(inputs.left.shape[0], max_images)
+        img_left = inputs.left[:n].detach().float().cpu()
+        img_right = inputs.right[:n].detach().float().cpu()
+        img_left = ((img_left / img_left.amax()) * 128 + 127).to(torch.uint8)
+        img_right = ((img_right / img_right.amax()) * 128 + 127).to(torch.uint8)
+        disp_pred = disp_pred[:n].cpu()
+        disp_target = disp_target[:n].cpu()
+
+        fig, axes = plt.subplots(
+            nrows=n,
+            ncols=4,
+            figsize=(12, 3 * n),
+            squeeze=False,
+            layout="constrained",
+        )
+
+        vmin, vmax = -100, 100
+        try:
+            for i in range(n):
+                axes[i, 0].imshow(img_left[i].permute(1, 2, 0))
+                axes[i, 1].imshow(img_right[i].permute(1, 2, 0))
+                axes[i, 2].imshow(
+                    disp_pred[i],
+                    cmap="jet",
+                    vmin=vmin,
+                    vmax=vmax,
+                )
+
+                im = axes[i, 3].imshow(
+                    disp_target[i],
+                    cmap="jet",
+                    vmin=vmin,
+                    vmax=vmax,
+                )
+
+                for ax, title in zip(
+                    axes[i],
+                    [
+                        "Left",
+                        "Right",
+                        "Pred. disparity",
+                        "Ground truth",
+                    ],
+                ):
+                    ax.set_title(title)
+                    ax.axis("off")
+
+            fig.colorbar(
+                im,
+                ax=axes[:, 2:].ravel().tolist(),
+                shrink=0.8,
+                label="Disparity (px)",
+            )
+
+            fig.savefig(
+                f"{save_folder}/{filename}_{idx}.pdf",
+                dpi=600,
+                bbox_inches="tight",
+            )
+
+        finally:
+            plt.close(fig)
+
+    @torch.inference_mode()
+    def inference_test(self, dataloader, save_folder: Path, filename: str):
+
+        previous_mode = self.model.training
+        self.model.eval()
+
+        correct = torch.zeros((), dtype=torch.long, device=self.device)
+        pixels = 0
+        progress = tqdm(dataloader)
+        try:
+            for idx, inputs in enumerate(progress):
+
+                # move inputs to gpu
+                inputs = self._to_device(inputs)
+
+                # model prediction
+                with torch.autocast(
+                    device_type=self.config.device, dtype=torch.bfloat16
+                ):
+                    disp_pred = self.model(inputs).float()
+
+                # Prevent unintended broadcasting
+                disp_target = inputs.disp.float()
+                if disp_pred.shape != disp_target.shape:
+                    raise ValueError(
+                        f"Disparity prediction shape: {disp_pred.shape}, "
+                        f"Disparity target shape: {disp_target.shape}"
+                    )
+
+                # compute 3-pix acc
+                # Valid ground-truth pixels
+                valid = disp_target.isfinite()
+                error = (disp_pred - disp_target).abs_()
+                correct += ((error < 3.0) & valid).sum()
+                pixels += valid.sum()
+
+                # once in a while save predicted disparity maps
+                if (idx > 0) & (idx % 50 == 0):
+                    self._save_images_inference(
+                        inputs,
+                        disp_pred,
+                        disp_target,
+                        save_folder=save_folder,
+                        filename=filename,
+                        idx=idx,
+                    )
+
+        finally:
+            self.model.train(previous_mode)
+
+        return (correct / pixels).item()

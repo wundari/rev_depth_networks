@@ -3,10 +3,11 @@ import os
 
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 
+import re
 import numpy as np
-import torch
+from scipy.stats import sem
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -37,6 +38,11 @@ class FourierAnalysis(BinocularIntegration):
         # set up output directories
         self.make_dirs()
 
+        # find ablated layers that are matched with layer_ablated_indices
+        self.ablated_layer_indices = config_bi.ablated_layer_indices
+        self.ablated_layer_index_of: dict[str, int] = {}  # conv name -> numbered layer
+        self.ablated_layers = self.find_ablated_layers(self.ablated_layer_indices)
+
     def make_dirs(self):
 
         # fourier analysis directory
@@ -46,6 +52,40 @@ class FourierAnalysis(BinocularIntegration):
         )
         if not os.path.exists(self.fa_dir):
             os.makedirs(self.fa_dir, exist_ok=True)
+
+    def find_ablated_layers(self, ablated_layer_indices: list) -> dict[str, nn.Module]:
+
+        if not ablated_layer_indices:
+            raise ValueError(
+                "layer_indices should not be empty.\n"
+                + "Please select at least one numbered layer [GC-Net: 19-22]"
+            )
+
+        ablated_layers = {}
+        found_layers = set()
+        for layer_name, module in self.model.named_modules():
+
+            # find layer indices
+            ids = [
+                int(m.group(1))
+                for part in layer_name.split(".")
+                if (m := re.fullmatch(r"layer(\d+)[a-z]*", part))
+            ]
+
+            matched_layers = [n for n in ids if n in ablated_layer_indices]
+            if matched_layers and isinstance(module, self.conv_types):
+                ablated_layers[layer_name] = module
+                self.ablated_layer_index_of[layer_name] = matched_layers[0]
+                found_layers.update(matched_layers)
+
+        missing_layers = set(ablated_layer_indices) - found_layers
+        if missing_layers:
+            raise ValueError(
+                f"No convolution layer for ablated_layer_indices {sorted(missing_layers)}.\n"
+                "GC^Net: [19-22]"
+            )
+
+        return ablated_layers
 
     def interocular_xcorr_rf(
         self,
@@ -243,13 +283,135 @@ class FourierAnalysis(BinocularIntegration):
         # save data:
         torch.save(fourier_power_ratio, f"{self.fa_dir}/fourier_power_ratio.pt")
 
+    def get_ablation_masks(self, threshold: float = 0.1) -> dict[str, Tensor]:
+        """
+        Create a mask to turn off channels in DNN layers that mainly
+        carry monocular information.
+        This is indicated by the fourier power ratio < threshold
+        """
+
+        # load fourier power ratio data
+        filename = f"{self.fa_dir}/fourier_power_ratio.pt"
+        data = torch.load(filename, map_location="cpu")  # {layer_name: [B, C, D]}
+
+        # compute mean across batch for each feat_channels, and disp_channels
+        ablation_masks: dict[str, Tensor] = {}
+        for layer_name, act in data.items():
+
+            integration_mean = act.mean(dim=0)  # [n_feat_channels, n_disp_channels]
+            ablation_masks[layer_name] = integration_mean > threshold
+
+        return ablation_masks
+
+    def get_random_ablation_masks(
+        self, ablation_masks: dict[str, Tensor]
+    ) -> dict[str, Tensor]:
+        """
+        create masks that randomly turn off channels in DNN layers, but with the same
+        number of channels contained in ablation_masks obtained from fourier power ratio
+        """
+
+        ablation_random_masks: dict[str, Tensor] = {}
+        for layer_name, mask in ablation_masks.items():
+
+            # get the shape of the mask
+            m, n = mask.shape
+
+            # get the number of True elements
+            n_true = mask.sum().item()
+
+            random_indices = torch.randperm(m * n, device=mask.device)[:n_true]
+            mask_random = torch.zeros(m * n, dtype=torch.bool, device=mask.device)
+            mask_random[random_indices] = True
+            ablation_random_masks[layer_name] = mask_random.view(m, n)
+
+        return ablation_random_masks
+
+    def _ablate_channels(
+        self,
+        ablation_masks: dict[str, Tensor],
+    ) -> list[torch.utils.hooks.RemovableHandle]:
+
+        handles = []
+
+        for layer_name, module in self.ablated_layers.items():
+
+            mask = ablation_masks[layer_name].to(self.config.device)
+            print(
+                f"{layer_name}: turning off {int((~mask).sum())} / {mask.numel()} channels"
+            )
+
+            # define a hook for turning off channels
+            def hook(module, args, output, mask=mask):
+
+                n_trailing = output.ndim - 1 - mask.ndim
+                shape = (
+                    1,
+                    *mask.shape,
+                    *(1,) * n_trailing,
+                )  # for broadcasting the mask from [feat_channel, disp_channel] ->
+                # [1, feat_channel, disp_channel, 1, 1]
+                # return output.mul_(mask.to(output.dtype).view(shape))
+                return output.masked_fill_(~mask.view(shape), 0.0)
+
+            handles.append(module.register_forward_hook(hook))
+
+        return handles
+
+    def ablate_channels(self, dataloader, threshold: float = 0.1):
+
+        # set up directories for saving images from inference test
+        save_folder = Path(f"{self.fa_dir}/img_inferences")
+        save_folder.mkdir(parents=True, exist_ok=True)
+
+        # compute the network performance without ablation as the baseline
+        filename = "baseline"
+        baseline_performance = self.engine.inference_test(
+            dataloader, save_folder, filename
+        )
+
+        # get ablation masks
+        ablation_masks = self.get_ablation_masks(threshold)
+        ablation_random_masks = self.get_random_ablation_masks(ablation_masks)
+
+        # ablate channels according to the fourier power ratio
+        handles = self._ablate_channels(ablation_masks)
+        filename = "ablated"
+        try:
+            ablated_performance = self.engine.inference_test(
+                dataloader, save_folder, filename
+            )
+
+        finally:
+            for handle in handles:
+                handle.remove()
+
+        # ablate channels randomly
+        handles_random = self._ablate_channels(ablation_random_masks)
+        filename = "ablated_random"
+        try:
+            ablated_random_performance = self.engine.inference_test(
+                dataloader, save_folder, filename
+            )
+        finally:
+            for handle in handles_random:
+                handle.remove()
+
+        print(f"Baseline 3-pix accuracy: {baseline_performance:.4f}")
+        print(f"Ablated 3-pix accuracy: {ablated_performance:.4f}")
+        print(f"Ablated-random 3-pix accuracy: {ablated_random_performance:.4f}")
+
+        return baseline_performance, ablated_performance, ablated_random_performance
+    
+    def ablation_test_seeds(self, dataloader, threshold: float=0.1):
+
     def plotLine_fourier_power_ratio_interaction(self, save_flag: bool = True):
         """
         plot (line) the integration spectrum ratio for a single type of binocular
         interaction
         """
 
-        # load data
+        # load fourier power ratio data
         filename = f"{self.fa_dir}/fourier_power_ratio.pt"
         data = torch.load(filename, map_location="cpu")  # {layer_name: [B, C, D]}
 
@@ -320,7 +482,7 @@ class FourierAnalysis(BinocularIntegration):
 
         # plot reference (threshold) line
         axes.hlines(
-            [0.2],
+            [0.1],
             xmin=x_low - 1,
             xmax=x_up,
             colors="red",
@@ -348,6 +510,162 @@ class FourierAnalysis(BinocularIntegration):
         if save_flag == 1:
             fig.savefig(
                 f"{self.fa_dir}/fourier_power_ratio_{self.engine.binocular_interaction}.pdf",
+                dpi=600,
+                bbox_inches="tight",
+            )
+
+    def plotLine_fourier_power_ratio_all_interactions(
+        self, metric: str = "ratio", save_flag: bool = True
+    ):
+
+        if metric not in ("ratio", "count"):
+            raise ValueError("metric must be 'ratio' or 'count'")
+
+        # load data
+        fourier_ratio_mean_all: dict[str, np.ndarray] = {}
+        fourier_ratio_sem_all: dict[str, np.ndarray] = {}
+        for interaction in self.config.interactions:
+            mean_seeds = np.empty(
+                (len(self.config.seed_to_analyse), len(self.target_layers)),
+                dtype=np.float32,
+            )
+            for s, seed in enumerate(self.config.seed_to_analyse):
+
+                # interaction = "bem"
+                # s = 0
+                # seed = bi.config.seed_to_analyse[s]
+                if interaction == "default":
+                    epoch2load, iter2load = self.config.epoch_iter_to_load_default[s]
+                elif interaction == "bem":
+                    epoch2load, iter2load = self.config.epoch_iter_to_load_bem[s]
+                elif interaction == "cmm":
+                    epoch2load, iter2load = self.config.epoch_iter_to_load_cmm[s]
+                else:  # sum_diff
+                    epoch2load, iter2load = self.config.epoch_iter_to_load_sum_diff[s]
+
+                # update network configuration and directory addresses
+                self.update_network_config(interaction, seed, epoch2load, iter2load)
+
+                filename = f"{self.fa_dir}/fourier_power_ratio.pt"
+                data = torch.load(filename, map_location="cpu")
+
+                # compute mean and std across batch, feat_channels, and disp_channels
+                integration_mean = np.empty(len(self.target_layers), dtype=np.float32)
+                for i, (layer_name, act) in enumerate(data.items()):
+                    integration_mean[i] = act.mean()  # [n_layers]
+
+                # move to buffer
+                mean_seeds[s] = integration_mean
+
+            # for each binocular interaction, average over seeds
+            fourier_ratio_mean_all[interaction] = mean_seeds.mean(axis=0)
+            fourier_ratio_sem_all[interaction] = sem(mean_seeds, axis=0)
+
+        # plot line
+        sns.set_theme()
+        sns.set_theme(context="paper", style="white", font_scale=2, palette="deep")
+
+        figsize = (12, 6)
+        n_row = 1
+        n_col = 1
+
+        fig, axes = plt.subplots(
+            nrows=n_row, ncols=n_col, figsize=figsize, sharex=True, sharey=True
+        )
+
+        fig.text(
+            0.5,
+            1.0,
+            f"{self.model_name} - all interactions: "
+            f"Fourier power ratio across layers",
+            ha="center",
+        )
+        fig.text(-0.04, 0.5, f"Integration", va="center", rotation=90)
+        fig.text(0.5, -0.04, "Layer", ha="center")
+        fig.tight_layout()
+
+        plt.subplots_adjust(wspace=0.2, hspace=0.3)
+
+        colors = ["#333333", "#6a5acd", "#B22222", "#00CED1"]
+        labels = ["Concat", "BEM", "CMM", "Sum Diff"]
+
+        if self.model_name == "BNN":
+            x = list(range(3, 5))
+            x_low = 3
+            x_up = 5
+            x_step = 1
+        else:  # GC-Net variants
+            x = list(range(19, 38))
+            x_low = 19
+            x_up = 38
+            x_step = 2
+        y_low = 0.0
+        y_up = 0.81
+        y_step = 0.1
+
+        for i, interaction in enumerate(self.config.interactions):
+            mean = fourier_ratio_mean_all[interaction]
+            err = fourier_ratio_sem_all[interaction]
+            axes.plot(
+                x,
+                mean,
+                "-o",
+                linewidth=2,
+                markersize=12,
+                color=colors[i],
+                label=labels[i],
+                # linestyle=linestyle,
+            )
+            # axes.plot(x, integration_mean, "o", markersize=12, color=colors[0])
+            axes.fill_between(
+                x,
+                mean - err,
+                mean + err,
+                color=colors[i],
+                alpha=0.2,
+            )
+
+        # plot reference line
+        axes.hlines(
+            [0.1],
+            xmin=x_low - 1,
+            xmax=x_up,
+            colors="red",
+            linestyles="--",
+            linewidth=3,
+        )
+
+        axes.set_xticks(np.round(np.arange(x_low, x_up, x_step), 2))
+        axes.set_xticklabels(np.round(np.arange(x_low, x_up, x_step), 2))
+        axes.set_yticks(np.round(np.arange(y_low, y_up, y_step), 2))
+        axes.set_yticklabels(np.round(np.arange(y_low, y_up, y_step), 2))
+
+        axes.set_xlim(x_low - 1, x_up)
+        axes.set_ylim(y_low - 0.05, y_up)
+
+        # legend
+        plt.legend(
+            loc="upper left",
+            fontsize=16,
+            frameon=True,
+        )
+
+        # Hide the right and top spines
+        axes.spines["right"].set_visible(False)
+        axes.spines["top"].set_visible(False)
+
+        # Only show ticks on the left and bottom spines
+        axes.yaxis.set_ticks_position("left")
+        axes.xaxis.set_ticks_position("bottom")
+
+        # save figure
+        if save_flag == 1:
+            save_dir = f"{self.fa_dir}/../../../bino_interaction_group/plots"
+            if not os.path.exists(save_dir):
+                os.makedirs(save_dir, exist_ok=True)
+
+            fig.savefig(
+                f"{save_dir}/fourier_power_ratio_all_interactions.pdf",
                 dpi=600,
                 bbox_inches="tight",
             )

@@ -71,12 +71,12 @@ class BinocularIntegration:
         # set up output directories
         self.make_dirs()
 
-        self.target_layer_indices = config_bi.target_layer_indices
-
+        # buffer for hooking
         self.handles = []
-        self.conv_types = (nn.Conv2d, nn.Conv3d, nn.ConvTranspose2d, nn.ConvTranspose3d)
 
         # find target layers that are matched with layer_indices
+        self.conv_types = (nn.Conv2d, nn.Conv3d, nn.ConvTranspose2d, nn.ConvTranspose3d)
+        self.target_layer_indices = config_bi.target_layer_indices
         self.layer_index_of: dict[str, int] = {}  # conv name -> numbered layer
         self.target_layers = self.find_target_layers(self.target_layer_indices)
 
@@ -916,7 +916,7 @@ class BinocularIntegration:
         # compute correlation
         corr_sum_vs_bino: dict[str, Tensor] = {}
         corr_energy_vs_bino: dict[str, Tensor] = {}
-        corr_left_vs_right: dict[str, Tensor] = {}
+        # corr_left_vs_right: dict[str, Tensor] = {}
         for layer_name, bino in bino_resp.items():
 
             B = bino.shape[0]
@@ -1502,7 +1502,7 @@ class BinocularIntegration:
                 bbox_inches="tight",
             )
 
-    def plotLine_bino_integration_all_interactions(
+    def plotLine_fourier_power_ratio_all_interactions(
         self, metric: str = "ratio", save_flag: bool = True
     ):
 

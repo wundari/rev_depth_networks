@@ -17,5 +17,10 @@ class ConfigBI:
             default_factory=lambda: list(range(19, 38))
         )
 
+    # layer indices to be ablated
+    ablated_layer_indices: list[int] = field(
+        default_factory=lambda: list(range(19, 22))
+    )
+
     amp_dtype: torch.dtype = torch.bfloat16
     early_exit: bool = True

@@ -8,8 +8,8 @@ from dataclasses_json import dataclass_json
 class ConfigGCNet(ConfigBase):
 
     model_name: str = "GC_Net_LR"
-    binocular_interaction: str = "sum_diff"
-    seed: int = 16476
+    binocular_interaction: str = "bem"
+    seed: int = 1618
 
     # Preserve physical eye identity throughout
     # the dataset/model pipeline.

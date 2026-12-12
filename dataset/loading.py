@@ -6,19 +6,25 @@ from torch.utils.data import DataLoader
 from dataset.preprocess import seed_stereo_worker
 
 
-def make_loader(dataset, config, *, training=False, seed_offset=0):
-    workers = config.num_workers if training else config.eval_num_workers
+def make_loader(dataset, config, *, split="train", seed_offset=0):
+
+    workers = config.num_workers if split == "train" else config.eval_num_workers
     if workers < 0:
         raise ValueError("num_workers must be nonnegative")
+
+    if split == "train" or "test":
+        shuffle = False
+    else:  # validation
+        shuffle = True
     options = dict(
-        batch_size=config.batch_size if training else config.batch_size_val,
-        shuffle=False if training else True,
+        batch_size=config.batch_size if split == "train" else config.batch_size_val,
+        shuffle=shuffle,
         sampler=(
             torch.utils.data.RandomSampler(
                 dataset,
                 generator=torch.Generator().manual_seed(config.seed + seed_offset),
             )
-            if training
+            if split == "train"
             else None
         ),
         num_workers=workers,

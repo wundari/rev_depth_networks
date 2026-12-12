@@ -18,11 +18,14 @@ def main():
     fa.config.batch_size_val = 8
 
     # prepare dataset
-    train_loader, validation_loader, test_loader = engine.prepare_dataset()
-    fa.compute_fourier_power_ratio(train_loader)
+    # train_loader, validation_loader, test_loader = engine.prepare_dataset()
+    # fa.compute_fourier_power_ratio(train_loader)
 
-    # plot integration spectrum ratio for a single type of binocular interaction
-    fa.plotLine_fourier_power_ratio_interaction()
+    # # plot integration spectrum ratio for a single type of binocular interaction
+    # fa.plotLine_fourier_power_ratio_interaction()
+
+    # plot integration spectrum ratio for all interactions
+    fa.plotLine_fourier_power_ratio_all_interactions()
 
 
 if __name__ == "__main__":
