@@ -1136,7 +1136,7 @@ class EngineBase:
             )
 
             fig.savefig(
-                f"{save_folder}/{filename}_{idx}.pdf",
+                f"{save_folder}/{filename}_idx_{idx}.pdf",
                 dpi=600,
                 bbox_inches="tight",
             )

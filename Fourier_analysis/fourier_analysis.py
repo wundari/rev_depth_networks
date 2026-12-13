@@ -38,10 +38,14 @@ class FourierAnalysis(BinocularIntegration):
         # set up output directories
         self.make_dirs()
 
+        # params for lesion analysis
+        self.threshold_max = config_bi.threshold_max
+        self.thresholds = config_bi.thresholds
+
         # find ablated layers that are matched with layer_ablated_indices
-        self.ablated_layer_indices = config_bi.ablated_layer_indices
-        self.ablated_layer_index_of: dict[str, int] = {}  # conv name -> numbered layer
-        self.ablated_layers = self.find_ablated_layers(self.ablated_layer_indices)
+        self.lesion_layer_indices = config_bi.lesion_layer_indices
+        self.lesion_layer_index_of: dict[str, int] = {}  # conv name -> numbered layer
+        self.lesion_layers = self.find_lesion_layers(self.lesion_layer_indices)
 
     def make_dirs(self):
 
@@ -53,15 +57,20 @@ class FourierAnalysis(BinocularIntegration):
         if not os.path.exists(self.fa_dir):
             os.makedirs(self.fa_dir, exist_ok=True)
 
-    def find_ablated_layers(self, ablated_layer_indices: list) -> dict[str, nn.Module]:
+        # directory for lesion test images
+        self.lesion_dir = os.path.join(self.fa_dir, "lesion_analysis_images")
+        if not os.path.exists(self.lesion_dir):
+            os.makedirs(self.lesion_dir, exist_ok=True)
 
-        if not ablated_layer_indices:
+    def find_lesion_layers(self, lesion_layer_indices: list) -> dict[str, nn.Module]:
+
+        if not lesion_layer_indices:
             raise ValueError(
-                "layer_indices should not be empty.\n"
+                "lesion_layer_indices should not be empty.\n"
                 + "Please select at least one numbered layer [GC-Net: 19-22]"
             )
 
-        ablated_layers = {}
+        lesion_layers = {}
         found_layers = set()
         for layer_name, module in self.model.named_modules():
 
@@ -72,20 +81,20 @@ class FourierAnalysis(BinocularIntegration):
                 if (m := re.fullmatch(r"layer(\d+)[a-z]*", part))
             ]
 
-            matched_layers = [n for n in ids if n in ablated_layer_indices]
+            matched_layers = [n for n in ids if n in lesion_layer_indices]
             if matched_layers and isinstance(module, self.conv_types):
-                ablated_layers[layer_name] = module
-                self.ablated_layer_index_of[layer_name] = matched_layers[0]
+                lesion_layers[layer_name] = module
+                self.lesion_layer_index_of[layer_name] = matched_layers[0]
                 found_layers.update(matched_layers)
 
-        missing_layers = set(ablated_layer_indices) - found_layers
+        missing_layers = set(lesion_layer_indices) - found_layers
         if missing_layers:
             raise ValueError(
-                f"No convolution layer for ablated_layer_indices {sorted(missing_layers)}.\n"
+                f"No convolution layer for lesion_layer_indices {sorted(missing_layers)}.\n"
                 "GC^Net: [19-22]"
             )
 
-        return ablated_layers
+        return lesion_layers
 
     def interocular_xcorr_rf(
         self,
@@ -283,7 +292,7 @@ class FourierAnalysis(BinocularIntegration):
         # save data:
         torch.save(fourier_power_ratio, f"{self.fa_dir}/fourier_power_ratio.pt")
 
-    def get_ablation_masks(self, threshold: float = 0.1) -> dict[str, Tensor]:
+    def get_lesion_masks(self, threshold: float = 0.1) -> dict[str, Tensor]:
         """
         Create a mask to turn off channels in DNN layers that mainly
         carry monocular information.
@@ -295,24 +304,24 @@ class FourierAnalysis(BinocularIntegration):
         data = torch.load(filename, map_location="cpu")  # {layer_name: [B, C, D]}
 
         # compute mean across batch for each feat_channels, and disp_channels
-        ablation_masks: dict[str, Tensor] = {}
+        lesion_masks: dict[str, Tensor] = {}
         for layer_name, act in data.items():
 
             integration_mean = act.mean(dim=0)  # [n_feat_channels, n_disp_channels]
-            ablation_masks[layer_name] = integration_mean > threshold
+            lesion_masks[layer_name] = integration_mean > threshold
 
-        return ablation_masks
+        return lesion_masks
 
-    def get_random_ablation_masks(
-        self, ablation_masks: dict[str, Tensor]
+    def get_lesion_random_masks(
+        self, lesion_masks: dict[str, Tensor]
     ) -> dict[str, Tensor]:
         """
         create masks that randomly turn off channels in DNN layers, but with the same
         number of channels contained in ablation_masks obtained from fourier power ratio
         """
 
-        ablation_random_masks: dict[str, Tensor] = {}
-        for layer_name, mask in ablation_masks.items():
+        lesion_random_masks: dict[str, Tensor] = {}
+        for layer_name, mask in lesion_masks.items():
 
             # get the shape of the mask
             m, n = mask.shape
@@ -323,20 +332,20 @@ class FourierAnalysis(BinocularIntegration):
             random_indices = torch.randperm(m * n, device=mask.device)[:n_true]
             mask_random = torch.zeros(m * n, dtype=torch.bool, device=mask.device)
             mask_random[random_indices] = True
-            ablation_random_masks[layer_name] = mask_random.view(m, n)
+            lesion_random_masks[layer_name] = mask_random.view(m, n)
 
-        return ablation_random_masks
+        return lesion_random_masks
 
-    def _ablate_channels(
+    def _lesion_channels(
         self,
-        ablation_masks: dict[str, Tensor],
+        lesion_masks: dict[str, Tensor],
     ) -> list[torch.utils.hooks.RemovableHandle]:
 
         handles = []
 
-        for layer_name, module in self.ablated_layers.items():
+        for layer_name, module in self.lesion_layers.items():
 
-            mask = ablation_masks[layer_name].to(self.config.device)
+            mask = lesion_masks[layer_name].to(self.config.device)
             print(
                 f"{layer_name}: turning off {int((~mask).sum())} / {mask.numel()} channels"
             )
@@ -358,28 +367,18 @@ class FourierAnalysis(BinocularIntegration):
 
         return handles
 
-    def ablate_channels(self, dataloader, threshold: float = 0.1):
-
-        # set up directories for saving images from inference test
-        save_folder = Path(f"{self.fa_dir}/img_inferences")
-        save_folder.mkdir(parents=True, exist_ok=True)
-
-        # compute the network performance without ablation as the baseline
-        filename = "baseline"
-        baseline_performance = self.engine.inference_test(
-            dataloader, save_folder, filename
-        )
+    def lesion_test(self, dataloader, threshold: float = 0.1):
 
         # get ablation masks
-        ablation_masks = self.get_ablation_masks(threshold)
-        ablation_random_masks = self.get_random_ablation_masks(ablation_masks)
+        lesion_masks = self.get_lesion_masks(threshold)
+        lesion_random_masks = self.get_lesion_random_masks(lesion_masks)
 
         # ablate channels according to the fourier power ratio
-        handles = self._ablate_channels(ablation_masks)
-        filename = "ablated"
+        handles = self._lesion_channels(lesion_masks)
+        filename = f"lesion_fourier_threshold_{threshold:.2f}"
         try:
-            ablated_performance = self.engine.inference_test(
-                dataloader, save_folder, filename
+            lesion_performance = self.engine.inference_test(
+                dataloader, self.lesion_dir, filename
             )
 
         finally:
@@ -387,28 +386,285 @@ class FourierAnalysis(BinocularIntegration):
                 handle.remove()
 
         # ablate channels randomly
-        handles_random = self._ablate_channels(ablation_random_masks)
-        filename = "ablated_random"
+        print(f"=== Lesion analysis: threshold = {threshold} ===")
+        handles_random = self._lesion_channels(lesion_random_masks)
+        filename = f"lesion_random_threshold_{threshold:.2f}"
         try:
-            ablated_random_performance = self.engine.inference_test(
-                dataloader, save_folder, filename
+            lesion_random_performance = self.engine.inference_test(
+                dataloader, self.lesion_dir, filename
             )
         finally:
             for handle in handles_random:
                 handle.remove()
 
-        print(f"Baseline 3-pix accuracy: {baseline_performance:.4f}")
-        print(f"Ablated 3-pix accuracy: {ablated_performance:.4f}")
-        print(f"Ablated-random 3-pix accuracy: {ablated_random_performance:.4f}")
+        print(
+            f"Lesion 3-pix accuracy with threshold {threshold}: {lesion_performance:.4f}"
+        )
+        print(
+            f"Lesion-random 3-pix accuracy with threshold {threshold}: {lesion_random_performance:.4f}"
+        )
+        print(f"=====================================")
 
-        return baseline_performance, ablated_performance, ablated_random_performance
-    
-    def ablation_test_seeds(self, dataloader, threshold: float=0.1):
+        return lesion_performance, lesion_random_performance
+
+    def lesion_test_as_function_of_thresholds(self, dataloader):
+
+        # compute the network performance without ablation as the baseline
+        filename = "baseline"
+        baseline_performance = self.engine.inference_test(
+            dataloader, self.lesion_dir, filename
+        )
+
+        thresholds = self.thresholds
+        lesion_performances = torch.empty(len(thresholds), dtype=torch.float32)
+        lesion_random_performances = torch.empty_like(lesion_performances)
+        for i, threshold in enumerate(thresholds):
+            lesion_performances[i], lesion_random_performances[i] = self.lesion_test(
+                dataloader, threshold
+            )
+
+        print(f"Baseline 3-pix accuracy: {baseline_performance:.4f}")
+        print(f"Mean lesion 3-pix accuracy: {lesion_performances.mean():.4f}")
+        print(
+            f"Mean lesion-random 3-pix accuracy: {lesion_random_performances.mean():.4f}"
+        )
+
+        # save data
+        lesion_performance_data = {
+            "model_name": self.model_name,
+            "binocular_interaction": self.interaction,
+            "seed": self.config.seed,
+            "thresholds": thresholds,
+            "baseline": baseline_performance,
+            "lesion_fourier": lesion_performances,
+            "lesion_random": lesion_random_performances,
+        }
+        torch.save(lesion_performance_data, f"{self.fa_dir}/lesion_performance_data.pt")
+
+        # return baseline_performance, lesion_performances, lesion_random_performances
+
+    def plotLine_lesion_analysis_interaction(self):
+        """
+        Plot line the network performance as a function of threshold obtained from
+        the lesion analysis.
+        The threshold here is the fourier power ratio that
+        accounts for the turning off the feature or disparity channels that
+        mainly carry monocular information.
+        """
+
+        # load data
+        filename = f"{self.fa_dir}/lesion_performance_data.pt"
+        data = torch.load(filename, map_location="cpu", weights_only=False)
+
+        thresholds = data["thresholds"]  # [len(thresholds)]
+        baseline = data["baseline"]  # float
+        lesion_fourier = data["lesion_fourier"]  # [len(thresholds)]
+        lesion_random = data["lesion_random"]  # [len(thresholds)]
+        plt.hlines(
+            baseline, xmin=0.0, xmax=thresholds[-1], colors="red", linestyles="--"
+        )
+        plt.plot(thresholds, lesion_fourier)
+        plt.plot(thresholds, lesion_random)
+
+        plt.title(
+            f"Lesion analysis: {self.model_name}-{self.interaction} (seed: {self.config.seed})"
+        )
+        plt.legend(["Baseline", "Fourier", "Random"], loc="upper right")
+
+        plt.savefig(f"{self.fa_dir}/plotLine_lesion_analysis.pdf")
+
+    def plotLine_lesion_analysis_all_interactions(self, save_flag: bool = True):
+
+        # load data
+        baseline_mean_all: dict[str, np.ndarray] = {}
+        baseline_sem_all: dict[str, np.ndarray] = {}
+        lesion_fourier_mean_all: dict[str, np.ndarray] = {}
+        lesion_fourier_sem_all: dict[str, np.ndarray] = {}
+        lesion_random_mean_all: dict[str, np.ndarray] = {}
+        lesion_random_sem_all: dict[str, np.ndarray] = {}
+
+        for interaction in self.config.interactions:
+            baseline_seeds = np.empty(
+                len(self.config.seed_to_analyse), dtype=np.float32
+            )
+            fourier_seeds = np.empty(
+                (len(self.config.seed_to_analyse), len(self.thresholds)),
+                dtype=np.float32,
+            )
+            random_seeds = np.empty_like(fourier_seeds)
+            for s, seed in enumerate(self.config.seed_to_analyse):
+
+                # interaction = "bem"
+                # s = 0
+                # seed = bi.config.seed_to_analyse[s]
+                if interaction == "default":
+                    epoch2load, iter2load = self.config.epoch_iter_to_load_default[s]
+                elif interaction == "bem":
+                    epoch2load, iter2load = self.config.epoch_iter_to_load_bem[s]
+                elif interaction == "cmm":
+                    epoch2load, iter2load = self.config.epoch_iter_to_load_cmm[s]
+                else:  # sum_diff
+                    epoch2load, iter2load = self.config.epoch_iter_to_load_sum_diff[s]
+
+                # update network configuration and directory addresses
+                self.update_network_config(interaction, seed, epoch2load, iter2load)
+
+                filename = f"{self.fa_dir}/lesion_performance_data.pt"
+                data = torch.load(filename, map_location="cpu", weights_only=False)
+
+                # move to buffer
+                baseline_seeds[s] = data["baseline"]  # float
+                fourier_seeds[s] = data["lesion_fourier"]  # [len(thresholds)]
+                random_seeds[s] = data["lesion_random"]  # [len(thresholds)]
+
+            # for each binocular interaction, average over seeds
+            baseline_mean_all[interaction] = baseline_seeds.mean(axis=0)  # float
+            baseline_sem_all[interaction] = sem(baseline_seeds, axis=0)  # float
+            lesion_fourier_mean_all[interaction] = fourier_seeds.mean(
+                axis=0
+            )  # [len(thresholds)]
+            lesion_fourier_sem_all[interaction] = sem(
+                fourier_seeds, axis=0
+            )  # [len(thresholds)]
+            lesion_random_mean_all[interaction] = random_seeds.mean(
+                axis=0
+            )  # [len(thresholds)]
+            lesion_random_sem_all[interaction] = sem(
+                random_seeds, axis=0
+            )  # [len(thresholds)]
+
+        # plot line
+        sns.set_theme()
+        sns.set_theme(context="paper", style="white", font_scale=2, palette="deep")
+
+        figsize = (12, 6)
+        n_row = 1
+        n_col = 1
+
+        fig, axes = plt.subplots(
+            nrows=n_row, ncols=n_col, figsize=figsize, sharex=True, sharey=True
+        )
+
+        fig.text(
+            0.5,
+            1.0,
+            f"{self.model_name} - all interactions: "
+            f"Lesion analysis as a function of thresholds",
+            ha="center",
+        )
+        fig.text(-0.04, 0.5, f"Prediction acc.", va="center", rotation=90)
+        fig.text(0.5, -0.04, "Thresholds", ha="center")
+        fig.tight_layout()
+
+        plt.subplots_adjust(wspace=0.2, hspace=0.3)
+
+        colors = ["#333333", "#6a5acd", "#B22222", "#00CED1"]
+        labels = ["Concat-fourier", "BEM-fourier", "CMM-fourier", "Sum Diff-fourier"]
+        labels_random = ["Concat-random", "BEM-random", "CMM-random", "Sum Diff-random"]
+
+        x = self.thresholds
+        x_low = x[0]
+        x_up = x[-1] + 0.005
+        x_step = 0.01
+        y_low = 0.0
+        y_up = 0.91
+        y_step = 0.1
+
+        for i, interaction in enumerate(self.config.interactions):
+
+            # # plot baseline
+            # mean = baseline_mean_all[interaction]
+            # plt.hlines(mean, xmin=0.0, xmax=x_up, colors=colors[i])
+
+            # plot lesion_fourier
+            mean = lesion_fourier_mean_all[interaction]
+            err = lesion_fourier_sem_all[interaction]
+            axes.plot(
+                x,
+                mean,
+                "-o",
+                linewidth=2,
+                markersize=12,
+                color=colors[i],
+                label=labels[i],
+                # linestyle=linestyle,
+            )
+            # axes.plot(x, integration_mean, "o", markersize=12, color=colors[0])
+            axes.fill_between(
+                x,
+                mean - err,
+                mean + err,
+                color=colors[i],
+                alpha=0.2,
+            )
+
+            # plot lesion_random
+            mean = lesion_random_mean_all[interaction]
+            err = lesion_random_sem_all[interaction]
+            axes.plot(
+                x,
+                mean,
+                "--o",
+                linewidth=2,
+                markersize=12,
+                color=colors[i],
+                label=labels_random[i],
+                # linestyle=linestyle,
+            )
+            # axes.plot(x, integration_mean, "o", markersize=12, color=colors[0])
+            axes.fill_between(
+                x,
+                mean - err,
+                mean + err,
+                color=colors[i],
+                alpha=0.2,
+            )
+
+        # plot reference line
+        axes.hlines(
+            [0.5],
+            xmin=x_low - 0.0025,
+            xmax=x_up,
+            colors="red",
+            linestyles="--",
+            linewidth=3,
+        )
+
+        axes.set_xticks(np.round(np.arange(x_low, x_up, x_step), 2))
+        axes.set_xticklabels(np.round(np.arange(x_low, x_up, x_step), 2))
+        axes.set_yticks(np.round(np.arange(y_low, y_up, y_step), 2))
+        axes.set_yticklabels(np.round(np.arange(y_low, y_up, y_step), 2))
+
+        axes.set_xlim(x_low - 0.0025, x_up + 0.0025)
+        axes.set_ylim(y_low - 0.01, y_up)
+
+        # legend
+        plt.legend(loc="upper left", fontsize=12, frameon=True, ncol=4)
+
+        # Hide the right and top spines
+        axes.spines["right"].set_visible(False)
+        axes.spines["top"].set_visible(False)
+
+        # Only show ticks on the left and bottom spines
+        axes.yaxis.set_ticks_position("left")
+        axes.xaxis.set_ticks_position("bottom")
+
+        # save figure
+        if save_flag == 1:
+            save_dir = f"{self.fa_dir}/../../../bino_interaction_group/plots"
+            if not os.path.exists(save_dir):
+                os.makedirs(save_dir, exist_ok=True)
+
+            fig.savefig(
+                f"{save_dir}/lesion_analysis_all_interactions.pdf",
+                dpi=600,
+                bbox_inches="tight",
+            )
 
     def plotLine_fourier_power_ratio_interaction(self, save_flag: bool = True):
         """
         plot (line) the integration spectrum ratio for a single type of binocular
-        interaction
+        interaction and a given seed number
         """
 
         # load fourier power ratio data

@@ -17,7 +17,7 @@ def main():
     fa = FourierAnalysis(engine, config_bi)
 
     # prepare dataset
-    train_loader, validation_loader, test_loader = engine.prepare_dataset()
+    # train_loader, validation_loader, test_loader = engine.prepare_dataset()
     # fa.compute_fourier_power_ratio(train_loader)
 
     # # plot integration spectrum ratio for a single type of binocular interaction
@@ -26,10 +26,15 @@ def main():
     # # plot integration spectrum ratio for all interactions
     # fa.plotLine_fourier_power_ratio_all_interactions()
 
-    # ablation test
-    baseline_performance, ablated_performance, ablated_random_performance = (
-        fa.ablate_channels(test_loader)
-    )
+    # lesion test
+    # ablated_performance, ablated_random_performance = (
+    #     fa.lesion_test(test_loader)
+    # )
+    # fa.lesion_test_as_function_of_thresholds(test_loader)
+    # fa.plotLine_lesion_analysis()
+
+    # plot lesion analysis for all interactions
+    fa.plotLine_lesion_analysis_all_interactions()
 
 
 if __name__ == "__main__":
