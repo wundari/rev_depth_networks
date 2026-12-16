@@ -6,8 +6,8 @@ dist/
 wheels/
 run/
 *.egg-info
-Psychophysics/data/
-Psychophysics/run/
+#Psychophysics/data/
+#Psychophysics/run/
 
 # Virtual environments
 .venv
