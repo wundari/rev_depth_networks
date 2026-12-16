@@ -452,15 +452,30 @@ class PGM(RDSAnalysis):
         self,
         deltaLog_x1: Float[np.ndarray, "n_samples none"],
         deltaLog_x2: Float[np.ndarray, "none n_samples"],
-        lapse: float = 0.01,
+        gamma: float = 0.01,
         beta: float = -0.75,
-        pos_bias: float = -2,
+        alpha: float = -2,
     ) -> Float[np.ndarray, "n_samples n_samples"]:
+        """
+        see eq. 1 in Wichmann & Hill 2001:
+        The psychometric function: I. Fitting, sampling, and goodness of fit
+        https://link.springer.com/article/10.3758/BF03194544
 
-        delta = deltaLog_x1 - deltaLog_x2
-        prob_state = lapse + (1 - lapse) * expit(beta * delta + pos_bias)
+        gamma:  lower bound of psychometric function psi.
+            base rate of performance in the absence of a signal.
+            In forced-choice paradigms (n-AFC), this will usually
+                be fixed at the reciprocal of the number of alternatives per trial.
+            2AFC paradigm, and thus assume g to be fixed at .5.
 
-        return prob_state
+        """
+
+        delta_deltaLog = deltaLog_x1 - deltaLog_x2
+        # psychometric function psi
+        # psi = gamma + (1 - gamma) * expit(beta * delta + alpha)
+        # psi = gamma + (1 - gamma - lmbda) * expit(beta * delta_deltaLog + alpha)
+        psi = expit(beta * delta_deltaLog + alpha)
+
+        return psi
 
     def simulate_2afc(
         self, ref_stats, w_ref: Float[np.ndarray, "ref dotMatch dotDens"]
@@ -472,8 +487,8 @@ class PGM(RDSAnalysis):
         disp_labels = ref_stats["labels"]  # [dotMatch, dotDens, 2*n_rds_each_disp]
 
         n_dotMatch, n_dotDens, _ = deltaLog_odd.shape
-        p_corrects = np.empty((n_dotMatch, n_dotDens), dtype=np.float32)
-        p_correct_std = np.empty_like(p_corrects)
+        p_2afc = np.empty((n_dotMatch, n_dotDens), dtype=np.float32)
+        p_2afc_std = np.empty_like(p_2afc)
         for dm in range(n_dotMatch):
             for dd in range(n_dotDens):
 
@@ -484,22 +499,27 @@ class PGM(RDSAnalysis):
                 deltaLog_far = deltaLog_odd[dm, dd, idx_far]  # [n_rds]
 
                 # state 1: x1 = near, x2 = far (x1 is the correct response)
+                # p_correct = self.compute_prob_x1_x2(
+                #     deltaLog_near[:, None], deltaLog_far[None, :]
+                # )  # [n_rds, n_rds]
                 p_correct = self.compute_prob_x1_x2(
-                    deltaLog_near[:, None], deltaLog_far[None, :]
-                )  # [n_rds, n_rds]
+                    deltaLog_near, deltaLog_far
+                )  # [n_rds]
 
-                use = ~np.eye(len(idx_near), dtype=bool)
-                p_corrects[dm, dd] = p_correct[use].mean()
-                p_correct_std[dm, dd] = p_correct[use].std()
+                # use = ~np.eye(len(idx_near), dtype=bool)
+                # p_2afc[dm, dd] = p_correct[use].mean()
+                # p_2afc_std[dm, dd] = p_correct[use].std()
+                p_2afc[dm, dd] = p_correct.mean()
+                p_2afc_std[dm, dd] = p_correct.std()
 
         # save data
         suffix = ".npy"
         path = Path(self.pgm_dir) / ("p_2afc" + suffix)
-        np.save(path, p_corrects)
+        np.save(path, p_2afc)
         path = Path(self.pgm_dir) / ("p_2afc_std" + suffix)
-        np.save(path, p_correct_std)
+        np.save(path, p_2afc_std)
 
-        return p_corrects, p_correct_std
+        return p_2afc, p_2afc_std
 
     def plot_expected_disp(
         self,

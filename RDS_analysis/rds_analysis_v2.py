@@ -20,7 +20,6 @@ from engine.engine_base import EngineBase
 from RDS.DataHandler_RDS import RDS_Handler, DatasetRDS
 from SVM.svm_analysis import *
 from BNN.modules.bnn import build_bnn
-from GC_Net.modules.gcnet import build_gcnet
 from GC_Net_LR.modules.gcnet import build_gcnet
 from config.config_bnn import ConfigBNN
 from config.config_gcnet import ConfigGCNet

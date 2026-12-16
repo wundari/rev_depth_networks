@@ -6,6 +6,7 @@ dist/
 wheels/
 run/
 *.egg-info
+psychometric_fit/Data
 
 # Virtual environments
 .venv
