@@ -1,10 +1,10 @@
 # %% load necessary modules
-from Psychophysics.psycho_bw23_001 import Psycho_Sbj as Psycho
-from Psychophysics.psycho_bw23_001 import *
+
+import torch
 import pandas as pd
-import os
 from pathlib import Path
 
+from Psychophysics.psycho_bw23_001 import Psycho_Sbj as Psycho
 from config.config_psycho import ConfigPsycho
 
 # %matplotlib
@@ -40,7 +40,9 @@ for i in range(len(sbjID_list)):
     # plot
     psycho.plotLine_psycho(psycho_stat_df, save_flag)
 
-# %% average across participant
 psycho_stat_all_df = pd.concat(psycho_stat_all)
+# save data
+torch.save(psycho_stat_all_df, f"{psycho.data_dir}/psycho_stat_all_df.pt")
+# %% average across participant
 save_flag = 1
 psycho.plotLine_psycho_avg(psycho_stat_all_df, save_flag)

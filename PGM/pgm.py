@@ -16,6 +16,7 @@ from scipy.stats import sem
 from scipy.special import expit
 from jaxtyping import Float, Int
 
+from config.config_bnn import ConfigBNN
 from config.config_gcnet_lr import ConfigGCNet
 from RDS_analysis.rds_analysis_v2 import RDSAnalysis, RDSBankDataset
 
@@ -41,7 +42,7 @@ class PGM(RDSAnalysis):
            = P(Z|X, Y=Left) * P(Y=Left|X) + P(Z|X, Y=Right) * P(Y=Right|X)
     """
 
-    def __init__(self, config: ConfigGCNet) -> None:
+    def __init__(self, config: ConfigBNN | ConfigGCNet) -> None:
 
         super().__init__(config)
 
@@ -520,6 +521,14 @@ class PGM(RDSAnalysis):
         np.save(path, p_2afc_std)
 
         return p_2afc, p_2afc_std
+
+    def fit_with_psycho(self):
+
+        # load psycho data
+        filename = f"Psychophysics/data/bw23_001/psycho_stat_all_df.pt"
+        data_psycho = torch.load(
+            filename, weights_only=False
+        )  # [dotDens, dotMatch1, sbjID, mean_correct, sem_correct]
 
     def plot_expected_disp(
         self,

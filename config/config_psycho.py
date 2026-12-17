@@ -7,3 +7,6 @@ from dataclasses_json import dataclass_json
 class ConfigPsycho:
 
     experiment_id: str = "bw23_001"
+
+    # psycho-pgm fitting params
+    loss_type: str = "mse"  # ["mse", "bce"]

@@ -56,14 +56,13 @@ class Psycho_Sbj:
 
         # parent_folder = "/media/wundari/S990Pro2_4TB"
         parent_folder = os.path.abspath(f"{os.curdir}/")
-        self.datadir = (
-            f"{parent_folder}/Psychophysics/data/{self.experiment_id}/{self.sbjID}"
-        )
 
         # saving directory
         self.psycho_dir = os.path.join(f"{parent_folder}/Psychophysics/")
-        if not os.path.exists(self.psycho_dir):
-            os.makedirs(self.psycho_dir)
+
+        # data directory
+        self.data_dir = f"{parent_folder}/Psychophysics/data/{self.experiment_id}"
+        self.data_sbj_dir = f"{self.data_dir}/{self.sbjID}"
 
         # experiment directory
         run_id = self.config.experiment_id
@@ -81,7 +80,7 @@ class Psycho_Sbj:
 
     def load_data(self):
         paths = []
-        for root, dirs, files in os.walk(self.datadir):
+        for root, dirs, files in os.walk(self.data_sbj_dir):
             for file in files:
                 paths.append(os.path.join(root, file))
 
