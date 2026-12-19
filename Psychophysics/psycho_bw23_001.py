@@ -321,8 +321,8 @@ class Psycho_Sbj:
         )
 
         # start plotting
-        sns.set()
-        sns.set(context="paper", style="white", font_scale=3, palette="deep")
+        sns.set_theme()
+        sns.set_theme(context="paper", style="white", font_scale=3, palette="deep")
 
         figsize = (9, 9)
         n_row = 1

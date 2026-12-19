@@ -9,4 +9,4 @@ class ConfigPsycho:
     experiment_id: str = "bw23_001"
 
     # psycho-pgm fitting params
-    loss_type: str = "mse"  # ["mse", "bce"]
+    loss_type: str = "mse"  # ["mse", "bce", "kl"]

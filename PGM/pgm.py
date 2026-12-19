@@ -330,7 +330,7 @@ class PGM(RDSAnalysis):
             "roi_mean"
         ]  # [reference, dotMatch, dotDens, 2*n_rds_each_disp]
 
-        # variance across n_RDSs (including near and far)
+        # predicted disparity variance across rds frames n_RDSs (including near and far)
         # [reference, dotMatch, dotDens]
         var = roi_mean.var(axis=-1, ddof=1)
 
@@ -338,7 +338,7 @@ class PGM(RDSAnalysis):
         eps = 1e-8
 
         # Each has shape [RDS type, density]
-        var_left = var[0]
+        var_left = var[0]  # the variance when using left-eye as the reference
         var_right = var[1]
 
         # weight for left-reference
@@ -397,7 +397,9 @@ class PGM(RDSAnalysis):
 
         return post_weighted, post_near_weighted, post_far_weighted
 
-    def compute_expected_disp(self, ref_stats, w_ref):
+    def compute_expected_disp(
+        self, ref_stats, w_ref: Float[np.ndarray, "ref dotMatch dotDens"]
+    ):
 
         n = self.config.n_rds_each_disp
         # ensure that disparity labels are non-shuffled
@@ -453,7 +455,6 @@ class PGM(RDSAnalysis):
         self,
         deltaLog_x1: Float[np.ndarray, "n_samples none"],
         deltaLog_x2: Float[np.ndarray, "none n_samples"],
-        gamma: float = 0.01,
         beta: float = -0.75,
         alpha: float = -2,
     ) -> Float[np.ndarray, "n_samples n_samples"]:
@@ -484,7 +485,6 @@ class PGM(RDSAnalysis):
 
         # compute deltaLog, [dotMatch, dotDens, 2*n_rds_each_disp]
         deltaLog_odd = self.compute_deltaLog(ref_stats, w_ref)
-
         disp_labels = ref_stats["labels"]  # [dotMatch, dotDens, 2*n_rds_each_disp]
 
         n_dotMatch, n_dotDens, _ = deltaLog_odd.shape
@@ -1267,7 +1267,7 @@ class PGM(RDSAnalysis):
         fig.tight_layout()
         plt.subplots_adjust(wspace=0.2, hspace=0.3)
 
-        ## plot E_near
+        ## plot 2-AFC
         colors = ["#6a5acd", "#00CED1", "#333333"]
         x = np.array(self.dotDens_list)
         for i in range(len(self.config.dotMatch_list)):
@@ -1350,153 +1350,153 @@ class PGM(RDSAnalysis):
                 bbox_inches="tight",
             )
 
-    def plotLine_2afc_performance_seeds(self, save_flag: bool = True):
-        """
-        Plot 2-AFC performance averaged across all seed numbers for a given
-        binocular interaction
+    # def plotLine_2afc_performance_seeds(self, save_flag: bool = True):
+    #     """
+    #     Plot 2-AFC performance averaged across all seed numbers for a given
+    #     binocular interaction
 
-        """
+    #     """
 
-        p_2afc_seeds = np.empty(
-            (
-                len(self.config.seed_to_analyse),
-                len(self.config.dotMatch_list),
-                len(self.config.dotDens_list),
-            ),
-            dtype=np.float32,
-        )
+    #     p_2afc_seeds = np.empty(
+    #         (
+    #             len(self.config.seed_to_analyse),
+    #             len(self.config.dotMatch_list),
+    #             len(self.config.dotDens_list),
+    #         ),
+    #         dtype=np.float32,
+    #     )
 
-        # load expected_disp_near and far all seeds
-        for s, seed in enumerate(self.config.seed_to_analyse):
+    #     # load expected_disp_near and far all seeds
+    #     for s, seed in enumerate(self.config.seed_to_analyse):
 
-            # interaction = "sum_diff"
-            if self.binocular_interaction == "default":
-                epoch2load, iter2load = self.config.epoch_iter_to_load_default[s]
-            elif self.binocular_interaction == "bem":
-                epoch2load, iter2load = self.config.epoch_iter_to_load_bem[s]
-            elif self.binocular_interaction == "cmm":
-                epoch2load, iter2load = self.config.epoch_iter_to_load_cmm[s]
-            else:  # sum_diff
-                epoch2load, iter2load = self.config.epoch_iter_to_load_sum_diff[s]
-            # s = 0
+    #         # interaction = "sum_diff"
+    #         if self.binocular_interaction == "default":
+    #             epoch2load, iter2load = self.config.epoch_iter_to_load_default[s]
+    #         elif self.binocular_interaction == "bem":
+    #             epoch2load, iter2load = self.config.epoch_iter_to_load_bem[s]
+    #         elif self.binocular_interaction == "cmm":
+    #             epoch2load, iter2load = self.config.epoch_iter_to_load_cmm[s]
+    #         else:  # sum_diff
+    #             epoch2load, iter2load = self.config.epoch_iter_to_load_sum_diff[s]
+    #         # s = 0
 
-            path = Path(self.save_dir, f"experiment_{seed}", f"pgm_iter_{iter2load}")
-            p_2afc = np.load(f"{path}/p_2afc.npy")  # [dotMatch, dotDens]
+    #         path = Path(self.save_dir, f"experiment_{seed}", f"pgm_iter_{iter2load}")
+    #         p_2afc = np.load(f"{path}/p_2afc.npy")  # [dotMatch, dotDens]
 
-            # store to buffer
-            p_2afc_seeds[s] = p_2afc
+    #         # store to buffer
+    #         p_2afc_seeds[s] = p_2afc
 
-        # average across seeds, [dotMatch, dotDens]
-        p_2afc_mean = p_2afc_seeds.mean(axis=0)
-        p_2afc_sem = sem(p_2afc_seeds, axis=0)
+    #     # average across seeds, [dotMatch, dotDens]
+    #     p_2afc_mean = p_2afc_seeds.mean(axis=0)
+    #     p_2afc_sem = sem(p_2afc_seeds, axis=0)
 
-        # start plotting
-        stim_labels = ["aRDS", "hmRDS", "cRDS"]
-        markersize = 8
+    #     # start plotting
+    #     stim_labels = ["aRDS", "hmRDS", "cRDS"]
+    #     markersize = 8
 
-        sns.set_theme(context="paper", style="ticks", font_scale=2, palette="deep")
+    #     sns.set_theme(context="paper", style="ticks", font_scale=2, palette="deep")
 
-        figsize = (9, 6)
-        n_row = 1
-        n_col = 1
+    #     figsize = (9, 6)
+    #     n_row = 1
+    #     n_col = 1
 
-        fig, axes = plt.subplots(
-            nrows=n_row, ncols=n_col, figsize=figsize, sharex=True, sharey=True
-        )
+    #     fig, axes = plt.subplots(
+    #         nrows=n_row, ncols=n_col, figsize=figsize, sharex=True, sharey=True
+    #     )
 
-        fig.text(
-            0.5,
-            1.0,
-            f"2-AFC performance ({self.model_name}, interaction: {self.binocular_interaction})",
-            ha="center",
-            fontweight="semibold",
-        )
-        fig.text(-0.05, 0.5, "Prediction accuracy", va="center", rotation=90)
-        fig.text(0.5, -0.04, "Dot density", ha="center")
+    #     fig.text(
+    #         0.5,
+    #         1.0,
+    #         f"2-AFC performance ({self.model_name}, interaction: {self.binocular_interaction})",
+    #         ha="center",
+    #         fontweight="semibold",
+    #     )
+    #     fig.text(-0.05, 0.5, "Prediction accuracy", va="center", rotation=90)
+    #     fig.text(0.5, -0.04, "Dot density", ha="center")
 
-        fig.tight_layout()
-        plt.subplots_adjust(wspace=0.2, hspace=0.3)
+    #     fig.tight_layout()
+    #     plt.subplots_adjust(wspace=0.2, hspace=0.3)
 
-        ## plot E_near
-        colors = ["#6a5acd", "#00CED1", "#333333"]
-        x = np.array(self.dotDens_list)
-        for i in range(len(self.config.dotMatch_list)):
-            y = p_2afc_mean[i]
-            y_err = p_2afc_sem[i]
+    #     ## plot E_near
+    #     colors = ["#6a5acd", "#00CED1", "#333333"]
+    #     x = np.array(self.dotDens_list)
+    #     for i in range(len(self.config.dotMatch_list)):
+    #         y = p_2afc_mean[i]
+    #         y_err = p_2afc_sem[i]
 
-            axes.plot(
-                x,
-                y,
-                lw=2,
-                c=colors[i],
-                ls="-",
-            )
+    #         axes.plot(
+    #             x,
+    #             y,
+    #             lw=2,
+    #             c=colors[i],
+    #             ls="-",
+    #         )
 
-            # plot the marker
-            axes.plot(x, y, "o", markersize=markersize, c=colors[i])
+    #         # plot the marker
+    #         axes.plot(x, y, "o", markersize=markersize, c=colors[i])
 
-            axes.fill_between(
-                x, y - y_err, y + y_err, color=colors[i], alpha=0.2, lw=0, zorder=2
-            )
+    #         axes.fill_between(
+    #             x, y - y_err, y + y_err, color=colors[i], alpha=0.2, lw=0, zorder=2
+    #         )
 
-        # plot chance level
-        axes.hlines(
-            y=0.5, xmin=0.0, xmax=1.0, colors="red", linestyles="--", linewidth=2
-        )
+    #     # plot chance level
+    #     axes.hlines(
+    #         y=0.5, xmin=0.0, xmax=1.0, colors="red", linestyles="--", linewidth=2
+    #     )
 
-        x_low = 0.0
-        x_up = 1.05
-        x_step = 0.1
-        y_low = 0.0
-        y_up = 1.05
-        y_step = 0.1
+    #     x_low = 0.0
+    #     x_up = 1.05
+    #     x_step = 0.1
+    #     y_low = 0.0
+    #     y_up = 1.05
+    #     y_step = 0.1
 
-        axes.set_xticks(np.round(np.arange(x_low, x_up, x_step), 2))
-        axes.set_xticklabels(np.round(np.arange(x_low, x_up, x_step), 2))
-        axes.set_yticks(np.round(np.arange(y_low, y_up, y_step), 2))
-        axes.set_yticklabels(np.round(np.arange(y_low, y_up, y_step), 2))
+    #     axes.set_xticks(np.round(np.arange(x_low, x_up, x_step), 2))
+    #     axes.set_xticklabels(np.round(np.arange(x_low, x_up, x_step), 2))
+    #     axes.set_yticks(np.round(np.arange(y_low, y_up, y_step), 2))
+    #     axes.set_yticklabels(np.round(np.arange(y_low, y_up, y_step), 2))
 
-        axes.set_xlim(x_low, x_up)
-        axes.set_ylim(y_low, y_up)
+    #     axes.set_xlim(x_low, x_up)
+    #     axes.set_ylim(y_low, y_up)
 
-        ## legend
-        # one legend explaining colour (stimulus) and one explaining line style
-        stim_handles = [
-            Line2D(
-                [0],
-                [0],
-                color=c,
-                lw=3,
-                marker="o",
-                markersize=markersize,
-                markeredgecolor="white",
-                markeredgewidth=1.5,
-            )
-            for c in colors
-        ]
-        leg1 = axes.legend(
-            stim_handles,
-            stim_labels,
-            title="Stimulus",
-            frameon=False,
-            loc="lower left",
-            alignment="left",
-        )
-        axes.add_artist(leg1)
+    #     ## legend
+    #     # one legend explaining colour (stimulus) and one explaining line style
+    #     stim_handles = [
+    #         Line2D(
+    #             [0],
+    #             [0],
+    #             color=c,
+    #             lw=3,
+    #             marker="o",
+    #             markersize=markersize,
+    #             markeredgecolor="white",
+    #             markeredgewidth=1.5,
+    #         )
+    #         for c in colors
+    #     ]
+    #     leg1 = axes.legend(
+    #         stim_handles,
+    #         stim_labels,
+    #         title="Stimulus",
+    #         frameon=False,
+    #         loc="lower left",
+    #         alignment="left",
+    #     )
+    #     axes.add_artist(leg1)
 
-        # Hide the right and top spines
-        axes.spines["right"].set_visible(False)
-        axes.spines["top"].set_visible(False)
+    #     # Hide the right and top spines
+    #     axes.spines["right"].set_visible(False)
+    #     axes.spines["top"].set_visible(False)
 
-        # Only show ticks on the left and bottom spines
-        axes.yaxis.set_ticks_position("left")
-        axes.xaxis.set_ticks_position("bottom")
+    #     # Only show ticks on the left and bottom spines
+    #     axes.yaxis.set_ticks_position("left")
+    #     axes.xaxis.set_ticks_position("bottom")
 
-        if save_flag == 1:
-            if not os.path.exists(f"{self.save_dir}/plots"):
-                os.mkdir(f"{self.save_dir}/plots")
-            fig.savefig(
-                f"{self.save_dir}/plots/PlotLine_2afc_avg_seeds_{self.binocular_interaction}.pdf",
-                dpi=600,
-                bbox_inches="tight",
-            )
+    #     if save_flag == 1:
+    #         if not os.path.exists(f"{self.save_dir}/plots"):
+    #             os.mkdir(f"{self.save_dir}/plots")
+    #         fig.savefig(
+    #             f"{self.save_dir}/plots/PlotLine_2afc_avg_seeds_{self.binocular_interaction}.pdf",
+    #             dpi=600,
+    #             bbox_inches="tight",
+    #         )
