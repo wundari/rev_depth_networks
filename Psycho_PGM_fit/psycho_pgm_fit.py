@@ -317,14 +317,19 @@ class PsychoPGMFit(PGM):
         return evidence
 
     def predict_psychometric(
-        self,
-        evidence,
-        condition_shape,
-        beta: float,
-        position_bias: float,
+        self, evidence, condition_shape, beta: float, position_bias: float, gamma: float
     ):
         """
         Predict GC-Net 2AFC performance.
+
+        see eq. 1 in Wichmann & Hill 2001:
+        The psychometric function: I. Fitting, sampling, and goodness of fit
+        https://link.springer.com/article/10.3758/BF03194544
+
+        gamma:  lower bound of psychometric function psi.
+            base rate of performance in the absence of a signal.
+            In forced-choice paradigms (n-AFC), this will usually
+                be fixed at the reciprocal of the number of alternatives per trial.
 
         Returns:
             p_state1:  [dotMatch, dotDens]
@@ -338,7 +343,10 @@ class PsychoPGMFit(PGM):
             # p1 = expit(beta * diff + position_bias).mean()  # state 1 (near first)
             # p2 = expit(beta * diff - position_bias).mean()  # state 2 (near second)
             # p_state[c, k] = 0.5 * (p1 + p2)
-            p_state[c, k] = expit(beta * diff + position_bias).mean()
+            # p_state[c, k] = expit(beta * diff + position_bias).mean()
+            p_state[c, k] = (
+                gamma + (1 - gamma) * expit(beta * diff + position_bias)
+            ).mean()
 
         return p_state
 
@@ -388,13 +396,11 @@ class PsychoPGMFit(PGM):
 
             beta = theta[0]
             position_bias = theta[1]
+            gamma = theta[2]
 
             # Predict performance for all conditions
             model_pred = self.predict_psychometric(
-                evidence,
-                shape,
-                beta,
-                position_bias,
+                evidence, shape, beta, position_bias, gamma
             )
 
             loss = loss_fn(
@@ -406,13 +412,15 @@ class PsychoPGMFit(PGM):
 
         # Parameter initialization and constraints
         starts = [
-            [beta0, bias0]
+            [beta0, bias0, gamma0]
             for beta0 in (-1.0, -0.1, 0.1, 1.0)
             for bias0 in (-3.0, -1.0, -0.1, 0.1, 1.0, 3.0)
+            for gamma0 in (-1.0, -0.5, -0.25, 0.25, 0.5, 1.0)
         ]
         bounds = [
             (-3.0, 3.0),  # bound for beta
             (-3.0, 3.0),  # bound for alpha (position_bias)
+            (-1.0, 1.0),  # bound for gamma
         ]
 
         # Multiple initializations
@@ -436,13 +444,11 @@ class PsychoPGMFit(PGM):
         best = min(valid_fits, key=lambda x: x.fun)
         beta_hat = best.x[0]
         bias_hat = best.x[1]
+        gamma_hat = best.x[2]
 
         # Predict all experimental conditions
         model_pred = self.predict_psychometric(
-            evidence,
-            shape,
-            beta_hat,
-            bias_hat,
+            evidence, shape, beta_hat, bias_hat, gamma_hat
         )
 
         # Always report true MSE/RMSE, regardless of optimized loss
@@ -451,6 +457,7 @@ class PsychoPGMFit(PGM):
         return {
             "beta": beta_hat,
             "position_bias": bias_hat,
+            "gamma": gamma_hat,
             "loss": best.fun,
             "loss_type": loss_type,
             "mse": mse,
@@ -475,6 +482,7 @@ class PsychoPGMFit(PGM):
 
         print(f"Beta: {results['beta']:.6f}")
         print(f"Position bias: {results['position_bias']:.6f}")
+        print(f"Gamma: {results['gamma']:.6f}")
         print(f"loss: {results['loss']:.6f}")
         print(f"{self.loss_type}: {results['mse']:.6f}")
         print(f"RMSE: {results['rmse']:.6f}")
@@ -485,6 +493,7 @@ class PsychoPGMFit(PGM):
         rds_names = ["aRDS", "hmRDS", "cRDS"]
         beta_rds = np.empty(3)
         pos_bias_rds = np.empty(3)
+        gamma_rds = np.empty(3)
         # p_dnn_rds = np.empty_like(self.psycho_mean)
 
         for c, rds_name in enumerate(rds_names):
@@ -501,10 +510,11 @@ class PsychoPGMFit(PGM):
 
             beta_rds[c] = result["beta"]
             pos_bias_rds[c] = result["position_bias"]
+            gamma_rds[c] = result["gamma"]
             # p_dnn_rds[c] = result["p_correct"][c]
 
             print(
-                f"{rds_name}: beta = {beta_rds[c]:.4f}, pos_bias = {pos_bias_rds[c]:.4f}, RMSE = {result['rmse']:.4f}"
+                f"{rds_name}: beta = {beta_rds[c]:.4f}, pos_bias = {pos_bias_rds[c]:.4f}, gamma = {gamma_rds[c]:.4f}, RMSE = {result['rmse']:.4f}"
             )
 
         # save fitting results
@@ -584,14 +594,27 @@ class PsychoPGMFit(PGM):
         evidence = self.compute_pairwise_evidence(self.deltaLog_odd, self.disp_labels)
         beta = results["beta"]
         alpha = results["position_bias"]
+        gamma = results["gamma"]
 
         def model_predict(
             delta: Float[np.ndarray, "n_samples"],
             beta: float,
             alpha: float,
+            gamma: float,
         ) -> Float[np.ndarray, "n_samples n_samples"]:
+            """
+            see eq. 1 in Wichmann & Hill 2001:
+            The psychometric function: I. Fitting, sampling, and goodness of fit
+            https://link.springer.com/article/10.3758/BF03194544
 
-            psi = expit(beta * delta + alpha)
+            gamma:  lower bound of psychometric function psi.
+                base rate of performance in the absence of a signal.
+                In forced-choice paradigms (n-AFC), this will usually
+                    be fixed at the reciprocal of the number of alternatives per trial.
+            """
+
+            # psi = expit(beta * delta + alpha)
+            psi = gamma + (1 - gamma) * expit(beta * delta + alpha)
 
             return psi
 
@@ -601,7 +624,7 @@ class PsychoPGMFit(PGM):
 
         for (dotMatch, dotDens), delta in evidence.items():
 
-            p_correct = model_predict(delta, beta, alpha)  # [n_rds]
+            p_correct = model_predict(delta, beta, alpha, gamma)  # [n_rds]
             p_2afc[dotMatch, dotDens] = p_correct.mean()
             p_2afc_std[dotMatch, dotDens] = p_correct.std()
 
@@ -779,9 +802,20 @@ class PsychoPGMFit(PGM):
             delta: Float[np.ndarray, "n_samples"],
             beta: float,
             alpha: float,
+            gamma: float,
         ) -> Float[np.ndarray, "n_samples n_samples"]:
+            """
+            see eq. 1 in Wichmann & Hill 2001:
+            The psychometric function: I. Fitting, sampling, and goodness of fit
+            https://link.springer.com/article/10.3758/BF03194544
 
-            psi = expit(beta * delta + alpha)
+            gamma:  lower bound of psychometric function psi.
+                base rate of performance in the absence of a signal.
+                In forced-choice paradigms (n-AFC), this will usually
+                    be fixed at the reciprocal of the number of alternatives per trial.
+            """
+
+            psi = gamma + (1 - gamma) * expit(beta * delta + alpha)
 
             return psi
 
@@ -822,9 +856,10 @@ class PsychoPGMFit(PGM):
             )
             beta = results["beta"]
             alpha = results["position_bias"]
+            gamma = results["gamma"]
             for (dotMatch, dotDens), delta in evidence.items():
 
-                p_correct = model_predict(delta, beta, alpha)  # [n_rds]
+                p_correct = model_predict(delta, beta, alpha, gamma)  # [n_rds]
                 p_2afc_seeds[s, dotMatch, dotDens] = p_correct.mean()
 
         # average across seeds
@@ -996,6 +1031,20 @@ class PsychoPGMFit(PGM):
                 bbox_inches="tight",
             )
 
+    def plotLine_model_prediction_as_function_beta(self, save_flag: bool = True):
+
+        # load fitting results
+        filename = f"{psycho_pgm.psycho_pgm_dir}/psycho_pgm_fit.pt"
+        results = torch.load(filename, weights_only=False)
+        beta = results["beta"]
+        gamma = results["gamma"]
+        pos_bias = results["position_bias"]
+
+        delta = np.arange(-1, 1, 0.05)
+        psi = gamma + (1 - gamma) * expit(beta * delta + pos_bias)
+
+        plt.plot(delta, psi)
+
     def plotBar_psycho_pgm_loss_interactions(self, save_flag: bool = True):
         """
         plot the fitting-loss averaged across seeds for all binocular interactions
@@ -1096,8 +1145,8 @@ class PsychoPGMFit(PGM):
 
         # Set y-axis
         y_low = 0.0
-        y_up = 0.016
-        y_step = 0.005
+        y_up = 0.011
+        y_step = 0.002
         axes.set_yticks(np.arange(y_low, y_up, y_step))
         axes.set_ylim(y_low, y_up)
 
@@ -1433,7 +1482,7 @@ class PsychoPGMFit(PGM):
         # ==============================================
         # Plot transparent bars
         # ==============================================
-        y_max = 0.016
+        y_max = 0.011
         y_scale = max(y_max, 1e-8)
 
         for i, interaction in enumerate(interactions):

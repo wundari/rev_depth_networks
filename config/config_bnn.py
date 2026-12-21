@@ -9,7 +9,7 @@ from dataclasses_json import dataclass_json
 class ConfigBNN(ConfigBase):
 
     model_name: str = "BNN"
-    binocular_interaction: str = "sum_diff"
+    binocular_interaction: str = "cmm"
     seed: int = 94750
 
     # Preserve physical eye identity throughout

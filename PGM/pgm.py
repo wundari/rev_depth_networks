@@ -457,6 +457,7 @@ class PGM(RDSAnalysis):
         deltaLog_x2: Float[np.ndarray, "none n_samples"],
         beta: float = -0.75,
         alpha: float = -2,
+        gamma: float = 0.25,
     ) -> Float[np.ndarray, "n_samples n_samples"]:
         """
         see eq. 1 in Wichmann & Hill 2001:
@@ -467,15 +468,14 @@ class PGM(RDSAnalysis):
             base rate of performance in the absence of a signal.
             In forced-choice paradigms (n-AFC), this will usually
                 be fixed at the reciprocal of the number of alternatives per trial.
-            2AFC paradigm, and thus assume g to be fixed at .5.
 
         """
 
         delta_deltaLog = deltaLog_x1 - deltaLog_x2
         # psychometric function psi
-        # psi = gamma + (1 - gamma) * expit(beta * delta + alpha)
+        psi = gamma + (1 - gamma) * expit(beta * delta_deltaLog + alpha)
         # psi = gamma + (1 - gamma - lmbda) * expit(beta * delta_deltaLog + alpha)
-        psi = expit(beta * delta_deltaLog + alpha)
+        # psi = expit(beta * delta_deltaLog + alpha)
 
         return psi
 

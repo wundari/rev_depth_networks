@@ -12,7 +12,7 @@ psycho_pgm = PsychoPGMFit(config, config_psycho)
 
 # results, beta_rds, pos_bias_rds = psycho_pgm.fit_wrapper()
 
-# plot fitting
+# # plot fitting
 # psycho_pgm.plotLine_psycho_pgm_fit()
 
 # plot fitting all seeds, single interaction
