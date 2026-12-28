@@ -363,14 +363,21 @@ class PsychoPGM(PGM):
             #         + expit(beta * diff - position_bias)
             #     )
             # ).mean()
-            p_state[c, k] = (
-                gamma
-                + (1 - gamma - lapse / np.sqrt(var[c, k]))
-                * expit(beta * (diff + 1.0 / np.sqrt(var[c, k])) + position_bias)
-            ).mean()
             # p_state[c, k] = (
-            #     gamma + (1 - gamma) * expit(beta * diff + position_bias)
+            #     (gamma + lapse / np.sqrt(var[c, k]))
+            #     + (1 - gamma - lapse / np.sqrt(var[c, k]))
+            #     * expit(beta * (diff + 1.0 / np.sqrt(var[c, k])) + position_bias)
             # ).mean()
+            p_correct = self.compute_prob_x1_x2(
+                deltaLog_x1=diff,
+                deltaLog_x2=0.0,
+                var_beta=var[c, k],
+                beta=beta,
+                alpha=position_bias,
+                gamma=gamma,
+                lapse=lapse,
+            )
+            p_state[c, k] = p_correct.mean()
 
         return p_state
 
@@ -439,16 +446,16 @@ class PsychoPGM(PGM):
         # Parameter initialization and constraints
         starts = [
             [beta0, bias0, gamma0, lapse0]
-            for beta0 in (-5.0, -3.0, -1.0, -0.1, 0.1, 1.0, 3.0, 5.0)
-            for bias0 in (-6.0, -3.0, -1.0, -0.1, 0.1, 1.0, 3.0, 6.0)
-            for gamma0 in (0.0, 0.25, 0.5)
-            for lapse0 in (-0.5, -0.25, 0.0, 0.25, 0.5)
+            for beta0 in (-3.0, -1.0, -0.1, 0.1, 1.0, 3.0)
+            for bias0 in (-2.0, -0.5, 0.5, 2.0)
+            for gamma0 in (0.0, 0.25, 0.5, 1.0)
+            for lapse0 in (0.0, 0.02, 0.1)
         ]
         bounds = [
             (-5.0, 5.0),  # bound for beta
             (-6.0, 6.0),  # bound for alpha (position_bias)
             (0.0, 0.5),  # bound for gamma
-            (-0.5, 0.5),  # bound for lapse
+            (0.0, 0.5),  # bound for lapse
         ]
 
         # Multiple initializations
@@ -673,12 +680,11 @@ class PsychoPGM(PGM):
 
         delta_deltaLog = deltaLog_x1 - deltaLog_x2 + 1.0 / np.sqrt(var_beta)
         # delta_deltaLog = deltaLog_x1 - deltaLog_x2
-        # psychometric function psi
 
-        # psi = gamma + (1 - gamma) * expit(beta * delta_deltaLog + alpha)
-        psi = gamma + (1 - gamma - lapse / np.sqrt(var_beta)) * expit(
-            beta * delta_deltaLog + alpha
-        )
+        # psychometric function psi
+        psi = (gamma + lapse / np.sqrt(var_beta)) + (
+            1 - gamma - lapse / np.sqrt(var_beta)
+        ) * expit(beta * delta_deltaLog + alpha)
 
         return psi
 
@@ -707,7 +713,6 @@ class PsychoPGM(PGM):
         )
         # get fitting params
         beta = results["beta"]
-        # beta2 = results["beta2"]
         pos_bias = results["position_bias"]
         gamma = results["gamma"]
         lapse = results["lapse"]
@@ -715,8 +720,13 @@ class PsychoPGM(PGM):
         # compute deltaLog, [dotMatch, dotDens, 2*n_rds_each_disp]
         deltaLog_odd = self.compute_deltaLog(ref_stats, w_ref)
         disp_labels = ref_stats["labels"]  # [dotMatch, dotDens, 2*n_rds_each_disp]
-        var_beta = ref_stats["var_spatial"].mean(axis=0)  # [dotMatch, dotDens]
-        # var_gamma = ref_stats["var_spatial"].mean(axis=0)  # [dotMatch, dotDens]
+        var_noise = ref_stats["var_spatial"]  # + ref_stats["var_within"]
+
+        # weighted variance, [dotMatch, dotDens]
+        var_beta = np.einsum("rmd, rmd -> md", w_ref, var_noise, optimize=True)
+        # var_beta = ref_stats["var_spatial"].mean(
+        #     axis=0
+        # )  # averaged across eye-reference [dotMatch, dotDens]
 
         n_dotMatch, n_dotDens, _ = deltaLog_odd.shape
         p_2afc = np.empty((n_dotMatch, n_dotDens), dtype=np.float32)

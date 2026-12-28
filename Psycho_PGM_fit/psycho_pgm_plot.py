@@ -1551,7 +1551,7 @@ class PsychoPGMPlot(PsychoPGM):
             if not os.path.exists(path):
                 os.mkdir(path)
             fig.savefig(
-                f"{path}/PlotLine_2afc_static_and_dynamic_avg_{self.binocular_interaction}_{self.seed}.pdf",
+                f"{path}/PlotLine_2afc_static_and_dynamic_avg_{self.binocular_interaction}.pdf",
                 dpi=600,
                 bbox_inches="tight",
             )

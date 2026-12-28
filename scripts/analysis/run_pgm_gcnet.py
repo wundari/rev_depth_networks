@@ -22,14 +22,14 @@ def main():
     rds_bank = pgm.create_rds_bank(pgm.background_flag, pgm.pedestal_flag)
 
     interactions = pgm.config.interactions
-    # interactions = ["bem"]
+    # interactions = ["default"]
     # seeds = [1618]
     for interaction in interactions:
         for s, seed in enumerate(pgm.config.seed_to_analyse):
             # for s, seed in enumerate(seeds):
 
             # interaction = "default"
-            # s = 1
+            # s = 2
             # seed = pgm.config.seed_to_analyse[s]
             if interaction == "default":
                 epoch2load, iter2load = pgm.config.epoch_iter_to_load_default[s]
