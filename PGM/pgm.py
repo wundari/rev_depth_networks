@@ -1,14 +1,9 @@
 # %% load necessary packages
 import torch
-from torch import Tensor
 from torch.utils.data import SequentialSampler
 
 import os
-import gc
 import numpy as np
-import matplotlib.pyplot as plt
-import seaborn as sns
-from matplotlib.lines import Line2D
 
 from pathlib import Path
 from tqdm import tqdm
@@ -45,6 +40,8 @@ class PGM(RDSAnalysis):
     def __init__(self, config: ConfigBNN | ConfigGCNet) -> None:
 
         super().__init__(config)
+
+        self.n_rds_each_disp = config.n_rds_each_disp
 
         # create folders for pgm analysis
         self._create_pgm_dir()
@@ -93,11 +90,13 @@ class PGM(RDSAnalysis):
         self.config.model_pretrained = self.model_pretrained
 
         # update the experiment directories based on the new interaction
-        self.save_dir = (
-            f"{self.model_name}/run/{self.dataset}/"
-            + f"bino_interaction_{self.binocular_interaction}/"
+        self.save_dir = os.path.join(
+            self.model_name,
+            "run",
+            self.dataset,
+            f"bino_interaction_{self.binocular_interaction}",
         )
-        self.experiment_dir = f"{self.save_dir}/" + f"experiment_{self.seed}"
+        self.experiment_dir = os.path.join(self.save_dir, f"experiment_{self.seed}")
 
         # update folders for pgm
         self._create_pgm_dir()
@@ -110,9 +109,563 @@ class PGM(RDSAnalysis):
             + f"Seed: {seed_old} => {self.config.seed}\n"
             + f"Epoch: {epoch_old} => {self.config.epoch_to_load}\n"
             + f"Iter: {iter_old} => {self.config.iter_to_load}\n"
+            + f"Save directory: {self.save_dir}\n"
             + f"Experiment directory: {self.experiment_dir}\n"
             + f"PGM directory: {self.pgm_dir}\n"
             + "==============================================================\n"
+        )
+
+    def _compute_variance_based_on_expected_disp(
+        self, ref_stats, static: bool = False, n_avg: int = 32
+    ):
+
+        ## compute total variance based on expected disparity
+        mu_disp = ref_stats.pop(
+            "mu_disp"
+        )  # [ref, dotMatch, dotDens, 2*n_rds_each_disp, h_roi, w_roi]
+        n_trials = mu_disp.shape[3] // 2
+
+        # for dynamic case, average mu_disp every 32 samples.
+        # This corresponds to ~30 Hz dot refresh rate in the psychophysics experiment.
+
+        # if not static:
+        #     assert n_trials % n_avg == 0, "n_rds_each_disp must be divisible by n_avg"
+
+        #     n_trials = self.config.n_rds_each_disp // n_avg  # 256 // 32 = 8
+        #     *lead, _, h, w = mu_disp.shape  # lead = [ref, dotMatch, dotDens]
+
+        #     mu_disp = (
+        #         mu_disp.reshape(*lead, 2, n_trials, n_avg, h, w)  # 2 = far, near
+        #         .mean(axis=-3)  # average the 32 maps
+        #         .reshape(*lead, 2 * n_trials, h, w)  # [..., 16, h, w]
+        #     )
+        if not static:
+            assert n_trials % n_avg == 0, "n_rds_each_disp must be divisible by n_avg"
+            n_trials //= n_avg
+
+            def block_avg(x, axis):
+                """Average consecutive blocks of n_avg samples along the sample axis."""
+                shape = x.shape[:axis] + (2 * n_trials, n_avg) + x.shape[axis + 1 :]
+                return x.reshape(shape).mean(axis=axis + 1)
+
+            mu_disp = block_avg(
+                mu_disp, axis=3
+            )  # [ref, dotMatch, dotDens, 2*n_trials, h_roi, w_roi]
+            ref_stats["roi_mean"] = block_avg(ref_stats["roi_mean"], axis=3)
+            ref_stats["posterior_spatial_avg"] = block_avg(
+                ref_stats["posterior_spatial_avg"], axis=3
+            )
+
+            # every block must contain only one label
+            labels_blk = ref_stats["labels"].reshape(
+                *ref_stats["labels"].shape[:-1], 2 * n_trials, n_avg
+            )
+            assert np.all(labels_blk == labels_blk[..., :1])
+            ref_stats["labels"] = labels_blk[..., 0]  # [dotMatch, dotDens, n_trials]
+
+        # spatial average across pixels for each disp_map (spatially-averaged disparity maps):
+        mu_disp_spatial_avg = mu_disp.mean(
+            axis=(-2, -1)
+        )  # [ref, dotMatch, dotDens, 2*n_trials]
+        disp_spatial_avg_near = mu_disp_spatial_avg[
+            ..., n_trials:
+        ]  # [ref, dotMatch, dotDens, n_trials]
+        disp_spatial_avg_far = mu_disp_spatial_avg[
+            ..., :n_trials
+        ]  # [ref, dotMatch, dotDens, n_trials]
+
+        # 1. spatial variance (across pixels) within each disparity map,
+        # then averaged over all disp-maps (include near and far)
+        if static:
+            var_spatial = mu_disp.var(
+                axis=(-2, -1)
+            )  # [ref, dotMatch, dotDens, 2*n_trials]
+            var_near = var_spatial[..., n_trials:]  # [ref, dotMatch, dotDens, n_trials]
+            var_far = var_spatial[..., :n_trials]  # [ref, dotMatch, dotDens, n_trials]
+            var_spatial = (0.5 * (var_near + var_far)).mean(
+                axis=-1
+            )  # [ref, dotMatch, dotDens]
+
+        else:  # dynamic case
+            var_spatial = mu_disp.var(axis=(-2, -1)).mean(
+                axis=3
+            )  # [ref, dotMatch, dotDens]
+
+        # 2. variance across spatially-averaged-disp_maps for each near/far disp
+        if static:
+            var_within_disp = np.zeros_like(var_spatial)  # [ref, dotMatch, dotDens]
+
+        else:  # dynamic
+            # calculate variance across the spatially-averaged disparity maps
+            var_near = disp_spatial_avg_near.var(axis=-1)  # [ref, dotMatch, dotDens]
+            var_far = disp_spatial_avg_far.var(axis=-1)  # [ref, dotMatch, dotDens]
+            var_within_disp = 0.5 * (var_near + var_far)  # [ref, dotMatch, dotDens]
+
+        # 3. variance between spatially-averaged-disp_map-near vs spatially-averaged-disp_map-far
+        if static:
+            var_between_disp = (
+                0.25 * (disp_spatial_avg_near - disp_spatial_avg_far) ** 2
+            ).mean(
+                axis=-1
+            )  # [ref, dotMatch, dotDens]
+
+        else:  # dynamic
+            var_between_disp = (
+                0.25
+                * (
+                    disp_spatial_avg_near.mean(axis=-1)
+                    - disp_spatial_avg_far.mean(axis=-1)
+                )
+                ** 2
+            )  # [ref, dotMatch, dotDens]
+
+        # sum all variances
+        var_total = (
+            var_spatial + var_within_disp + var_between_disp
+        )  # [ref, dotMatch, dotDens]
+
+        # get total variance directly from mu_disp (cross-checking with var_total)
+        if static:
+            pairs = np.stack(
+                [
+                    mu_disp[:, :, :, :n_trials],
+                    mu_disp[:, :, :, n_trials:],
+                ],
+                axis=3,
+            )  # [ref, dotMatch, dotDens, 2, n, h, w]
+            var_total_baseline = pairs.var(axis=(3, -2, -1)).mean(
+                axis=-1
+            )  # [ref, dotMatch, dotDens]
+
+        else:  # dynamic
+            var_total_baseline = mu_disp.var(
+                axis=(-3, -2, -1)
+            )  # [ref, dotMatch, dotDens]
+
+        # cross-check
+        np.testing.assert_allclose(var_total, var_total_baseline, rtol=1e-4, atol=1e-6)
+
+        return (
+            var_spatial,
+            var_within_disp,
+            var_between_disp,
+            var_total,
+            var_total_baseline,
+        )
+
+    # def _compute_variance_based_on_posterior(self, ref_stats):
+
+    #     # compute variance in the network's internal belief
+    #     posterior_near = ref_stats.pop(
+    #         "posterior_near"
+    #     )  # [ref, dotMatch, dotDens, 2*n_rds_each_disp, h_roi, w_roi]
+    #     posterior_far = ref_stats.pop(
+    #         "posterior_far"
+    #     )  # [ref, dotMatch, dotDens, 2*n_rds_each_disp, h_roi, w_roi]
+
+    #     n_trials = posterior_near.shape[3] // 2
+
+    #     # for dynamic case, average mu_disp every 32 samples.
+    #     # This corresponds to ~30 Hz dot refresh rate in the psychophysics experiment.
+    #     n_avg = 32
+    #     if not static:
+    #         assert n_trials % n_avg == 0, "n_rds_each_disp must be divisible by n_avg"
+    #         n_trials //= n_avg
+
+    #         def block_avg(x, axis):
+    #             """Average consecutive blocks of n_avg samples along the sample axis."""
+    #             shape = x.shape[:axis] + (2 * n_trials, n_avg) + x.shape[axis + 1 :]
+    #             return x.reshape(shape).mean(axis=axis + 1)
+
+    #         posterior_near = block_avg(
+    #             posterior_near, axis=3
+    #         )  # [ref, dotMatch, dotDens, 2*n_trials, h_roi, w_roi]
+    #         posterior_far = block_avg(
+    #             posterior_far, axis=3
+    #         )  # [ref, dotMatch, dotDens, 2*n_trials, h_roi, w_roi]
+    #         # ref_stats["roi_mean"] = block_avg(ref_stats["roi_mean"], axis=3)
+    #         # ref_stats["posterior_spatial_avg"] = block_avg(ref_stats["posterior_spatial_avg"], axis=3)
+
+    #         # # every block must contain only one label
+    #         # labels_blk = ref_stats["labels"].reshape(
+    #         #     *ref_stats["labels"].shape[:-1], 2 * n_trials, n_avg
+    #         # )
+    #         # assert np.all(labels_blk == labels_blk[..., :1])
+    #         # ref_stats["labels"] = labels_blk[..., 0]  # [dotMatch, dotDens, n_trials]
+
+    #     # spatial average across pixels for each disp_map (spatially-averaged disparity maps):
+    #     posterior_near_spatial_avg = posterior_near.mean(
+    #         axis=(-2, -1)
+    #     )  # [ref, dotMatch, dotDens, 2*n_trials]
+    #     posterior_far_spatial_avg = posterior_far.mean(
+    #         axis=(-2, -1)
+    #     )  # [ref, dotMatch, dotDens, 2*n_trials]
+
+    #     # 1. spatial variance (across pixels) within each disparity map,
+    #     # then averaged over all disp-maps (include near and far)
+    #     if static:
+    #         # variance for posterior_near
+    #         var_spatial = posterior_near.var(
+    #             axis=(-2, -1)
+    #         )  # [ref, dotMatch, dotDens, 2*n_trials]
+    #         var_stim_near_posterior_near = var_spatial[
+    #             ..., n_trials:
+    #         ]  # [ref, dotMatch, dotDens, n_trials]
+    #         var_stim_far_posterior_near = var_spatial[
+    #             ..., :n_trials
+    #         ]  # [ref, dotMatch, dotDens, n_trials]
+
+    #         # variance for posterior_far
+    #         var_spatial = posterior_far.var(
+    #             axis=(-2, -1)
+    #         )  # [ref, dotMatch, dotDens, 2*n_trials]
+    #         var_stim_near_posterior_far = var_spatial[
+    #             ..., n_trials:
+    #         ]  # [ref, dotMatch, dotDens, n_trials]
+    #         var_stim_far_posterior_far = var_spatial[
+    #             ..., :n_trials
+    #         ]  # [ref, dotMatch, dotDens, n_trials]
+
+    #         var_spatial = (
+    #             0.25
+    #             * (
+    #                 var_stim_near_posterior_near
+    #                 + var_stim_far_posterior_near
+    #                 + var_stim_near_posterior_far
+    #                 + var_stim_far_posterior_far
+    #             )
+    #         ).mean(
+    #             axis=-1
+    #         )  # [ref, dotMatch, dotDens]
+
+    #     else:  # dynamic case
+    #         var_near = posterior_near.var(axis=(-2, -1)).mean(
+    #             axis=-1
+    #         )  # [ref, dotMatch, dotDens]
+    #         var_far = posterior_far.var(axis=(-2, -1)).mean(
+    #             axis=-1
+    #         )  # [ref, dotMatch, dotDens]
+    #         var_spatial = 0.5 * (var_near + var_far)
+
+    #     # 2. variance across spatially-averaged-disp_maps for each near/far disp
+    #     if static:
+    #         var_within_disp = np.zeros_like(var_spatial)  # [ref, dotMatch, dotDens]
+
+    #     else:  # dynamic
+    #         # calculate variance across the spatially-averaged disparity maps
+    #         var_stim_near_posterior_near = posterior_near_spatial_avg[
+    #             ..., n_trials:
+    #         ].var(
+    #             axis=-1
+    #         )  # [ref, dotMatch, dotDens]
+    #         var_stim_far_posterior_near = posterior_near_spatial_avg[
+    #             ..., :n_trials
+    #         ].var(
+    #             axis=-1
+    #         )  # [ref, dotMatch, dotDens]
+    #         var_stim_near_posterior_far = posterior_far_spatial_avg[..., n_trials:].var(
+    #             axis=-1
+    #         )  # [ref, dotMatch, dotDens]
+    #         var_stim_far_posterior_far = posterior_far_spatial_avg[..., :n_trials].var(
+    #             axis=-1
+    #         )  # [ref, dotMatch, dotDens]
+
+    #         var_within_disp = 0.25 * (
+    #             var_stim_near_posterior_near
+    #             + var_stim_far_posterior_near
+    #             + var_stim_near_posterior_far
+    #             + var_stim_far_posterior_far
+    #         )  # [ref, dotMatch, dotDens]
+
+    #     # 3. variance between spatially-averaged-disp_map-near vs spatially-averaged-disp_map-far
+    #     if static:
+    #         # var between disp for posterior_near
+    #         var_between_disp_posterior_near = (
+    #             0.25
+    #             * (
+    #                 posterior_near_spatial_avg[..., n_trials:]
+    #                 - posterior_near_spatial_avg[..., :n_trials]
+    #             )
+    #             ** 2
+    #         ).mean(
+    #             axis=-1
+    #         )  # [ref, dotMatch, dotDens]
+
+    #         # var between disp for posterior_far
+    #         var_between_disp_posterior_far = (
+    #             0.25
+    #             * (
+    #                 posterior_far_spatial_avg[..., n_trials:]
+    #                 - posterior_far_spatial_avg[..., :n_trials]
+    #             )
+    #             ** 2
+    #         ).mean(
+    #             axis=-1
+    #         )  # [ref, dotMatch, dotDens]
+
+    #         var_between_disp = 0.5 * (
+    #             var_between_disp_posterior_near + var_between_disp_posterior_far
+    #         )
+
+    #     else:  # dynamic
+    #         var_between_disp = (
+    #             0.25
+    #             * (
+    #                 posterior_near_spatial_avg.mean(axis=-1)
+    #                 - posterior_far_spatial_avg.mean(axis=-1)
+    #             )
+    #             ** 2
+    #         )  # [ref, dotMatch, dotDens]
+
+    #     # sum all variances
+    #     var_total = (
+    #         var_spatial + var_within_disp + var_between_disp
+    #     )  # [ref, dotMatch, dotDens]
+
+    #     # get total variance directly from posterior_near and posterior_far (cross-checking with var_total)
+    #     if static:
+    #         pairs = np.stack(
+    #             [
+    #                 posterior_near[:, :, :, :n_trials],
+    #                 posterior_far[:, :, :, n_trials:],
+    #             ],
+    #             axis=3,
+    #         )  # [ref, dotMatch, dotDens, 2, n, h, w]
+    #         var_total_baseline = pairs.var(axis=(3, -2, -1)).mean(
+    #             axis=-1
+    #         )  # [ref, dotMatch, dotDens]
+
+    #     else:  # dynamic
+    #         var_total_baseline = 0.5 * (
+    #             posterior_near.var(axis=(-3, -2, -1))
+    #             + posterior_far.var(axis=(-3, -2, -1))
+    #         )  # [ref, dotMatch, dotDens]
+
+    #     # cross-check
+    #     np.testing.assert_allclose(var_total, var_total_baseline, rtol=1e-4, atol=1e-6)
+
+    #     return (
+    #         var_spatial,
+    #         var_within_disp,
+    #         var_between_disp,
+    #         var_total,
+    #         var_total_baseline,
+    #     )
+
+    @staticmethod
+    def _variance_one_channel(x, static):
+        """x: [ref, dotMatch, dotDens, 2n, h, w]; first n and last n are the two stimulus categories."""
+        n = x.shape[3] // 2
+        m = x.mean(axis=(-2, -1), dtype=np.float64)  # [..., 2n]
+        spatial = x.var(axis=(-2, -1), dtype=np.float64).mean(axis=-1)
+        first, second = m[..., :n], m[..., n:]  # stimulus categories
+
+        if static:
+            within = np.zeros_like(spatial)
+            between = (0.25 * (first - second) ** 2).mean(axis=-1)
+            pairs = np.stack([x[:, :, :, :n], x[:, :, :, n:]], axis=3)
+            baseline = pairs.var(axis=(3, -2, -1), dtype=np.float64).mean(axis=-1)
+        else:
+            within = 0.5 * (first.var(axis=-1) + second.var(axis=-1))
+            between = 0.25 * (first.mean(axis=-1) - second.mean(axis=-1)) ** 2
+            baseline = x.var(axis=(-3, -2, -1), dtype=np.float64)
+
+        total = spatial + within + between
+        np.testing.assert_allclose(total, baseline, rtol=1e-4, atol=1e-6)
+        return np.stack([spatial, within, between, total, baseline])
+
+    def _compute_variance_based_on_posterior(
+        self, ref_stats, static: bool = False, n_avg: int = 32
+    ):
+        results = []
+        for key in ("posterior_near", "posterior_far"):
+            x = ref_stats.pop(key)  # [ref, M, D, 2n, h, w]
+
+            if not static:
+                n = x.shape[3] // 2
+                assert n % n_avg == 0, "n_rds_each_disp must be divisible by n_avg"
+                shape = x.shape[:3] + (2 * n // n_avg, n_avg) + x.shape[4:]
+                x = x.reshape(shape).mean(axis=4, dtype=np.float64)
+
+            results.append(self._variance_one_channel(x, static))
+
+        # average the two channels; returns spatial, within, between, total, baseline
+        return tuple(0.5 * (results[0] + results[1]))
+
+    def _compute_variance_based_on_deltaLog(
+        self, ref_stats, static: bool = False, n_avg: int = 32
+    ):
+        """
+        Compute variance components of log-odds maps for
+        static and dynamic RDS presentations.
+
+        Inputs
+        ------
+        deltaLog:
+            [ref, dotMatch, dotDens, 2*n_rds_each_disp,
+             h_roi, w_roi]
+
+        Returns
+        -------
+        var_spatial:
+            Spatial variance within presentations.
+
+        var_within_disp:
+            Variance across presentations of the
+            same physical disparity.
+
+        var_between_disp:
+            Variance explained by the separation
+            between physical near and far responses.
+
+        var_total:
+            Sum of the three variance components.
+
+        var_total_baseline:
+            Direct calculation of total variance.
+
+        All returned arrays have shape:
+            [ref, dotMatch, dotDens]
+        """
+
+        # --------------------------------------------------
+        # Load data
+        # --------------------------------------------------
+        deltaLog = ref_stats.pop(
+            "deltaLog"
+        )  # [ref, dotMatch, dotDens, 2*n_rds_each_disp, h_roi, w_roi]
+        labels = ref_stats["labels"]
+        n_trials = deltaLog.shape[3] // 2
+
+        # --------------------------------------------------
+        # Temporal integration
+        # --------------------------------------------------
+        if not static:  # dynamic
+            assert n_trials % n_avg == 0, "n_rds_each_disp must be divisible by n_avg"
+            n_trials //= n_avg
+
+            def block_avg(x, axis):
+                """
+                Average consecutive blocks of n_avg samples along the sample axis.
+                """
+                shape = x.shape[:axis] + (2 * n_trials, n_avg) + x.shape[axis + 1 :]
+
+                return x.reshape(shape).mean(axis=axis + 1)
+
+            # Check labels before averaging the responses
+            # every block must contain only one label
+            labels_blk = labels.reshape(*labels.shape[:-1], 2 * n_trials, n_avg)
+            assert np.all(labels_blk == labels_blk[..., :1])
+            ref_stats["labels"] = labels_blk[..., 0]  # [dotMatch, dotDens, n_trials]
+
+            # temporal average of deltaLog
+            deltaLog = block_avg(deltaLog, axis=3)  # here deltaLog shape changes:
+            # [ref, dotMatch, dotDens, 2*n_rds_each_disp, h_roi, w_roi] => [ref, dotMatch, dotDens, 2*n_trials, h_roi, w_roi]
+            ref_stats["deltaLog"] = deltaLog
+            ref_stats["posterior_spatial_avg"] = block_avg(
+                ref_stats["posterior_spatial_avg"], axis=3
+            )
+            ref_stats["roi_mean"] = block_avg(ref_stats["roi_mean"], axis=3)
+
+        # --------------------------------------------------
+        # Spatial average for each presentation
+        # --------------------------------------------------
+        # spatial average across pixels for each disp_map (spatially-averaged disparity maps):
+        deltaLog_spatial_avg = deltaLog.mean(
+            axis=(-2, -1)
+        )  # [ref, dotMatch, dotDens, 2*n_trials]
+        deltaLog_spatial_avg_near = deltaLog_spatial_avg[
+            ..., n_trials:
+        ]  # [ref, dotMatch, dotDens, n_trials]
+        deltaLog_spatial_avg_far = deltaLog_spatial_avg[
+            ..., :n_trials
+        ]  # [ref, dotMatch, dotDens, n_trials]
+
+        # --------------------------------------------------
+        # Computing variance components
+        # --------------------------------------------------
+        # 1. spatial variance (across pixels) within each disparity map,
+        # then averaged over all disp-maps (include near and far)
+        # if static:
+        #     var_spatial = deltaLog.var(
+        #         axis=(-2, -1)
+        #     )  # [ref, dotMatch, dotDens, 2*n_trials]
+        #     var_near = var_spatial[..., n_trials:]  # [ref, dotMatch, dotDens, n_trials]
+        #     var_far = var_spatial[..., :n_trials]  # [ref, dotMatch, dotDens, n_trials]
+        #     var_spatial = (0.5 * (var_near + var_far)).mean(
+        #         axis=-1
+        #     )  # [ref, dotMatch, dotDens]
+
+        # else:  # dynamic case
+        #     var_spatial = deltaLog.var(axis=(-2, -1)).mean(
+        #         axis=3
+        #     )  # [ref, dotMatch, dotDens]
+        var_spatial = deltaLog.var(axis=(-2, -1)).mean(
+            axis=-1
+        )  # [ref, dotMatch, dotDens]
+
+        # 2. Within-disparity variance: variance across spatially-averaged-disp_maps WITHIN each near/far disp
+        if static:
+            var_within_disp = np.zeros_like(var_spatial)  # [ref, dotMatch, dotDens]
+
+        else:  # dynamic
+            # calculate variance across the spatially-averaged disparity maps
+            var_near = deltaLog_spatial_avg_near.var(
+                axis=-1
+            )  # [ref, dotMatch, dotDens]
+            var_far = deltaLog_spatial_avg_far.var(axis=-1)  # [ref, dotMatch, dotDens]
+            var_within_disp = 0.5 * (var_near + var_far)  # [ref, dotMatch, dotDens]
+
+        # 3. Between-variance: variance between spatially-averaged-disp_map-near vs spatially-averaged-disp_map-far
+        if static:
+            var_between_disp = (
+                0.25 * (deltaLog_spatial_avg_near - deltaLog_spatial_avg_far) ** 2
+            ).mean(
+                axis=-1
+            )  # [ref, dotMatch, dotDens]
+
+        else:  # dynamic
+            var_between_disp = (
+                0.25
+                * (
+                    deltaLog_spatial_avg_near.mean(axis=-1)
+                    - deltaLog_spatial_avg_far.mean(axis=-1)
+                )
+                ** 2
+            )  # [ref, dotMatch, dotDens]
+
+        # sum all variances
+        var_total = (
+            var_spatial + var_within_disp + var_between_disp
+        )  # [ref, dotMatch, dotDens]
+
+        # get total variance directly from mu_disp (cross-checking with var_total)
+        if static:
+            pairs = np.stack(
+                [
+                    deltaLog[:, :, :, :n_trials],
+                    deltaLog[:, :, :, n_trials:],
+                ],
+                axis=3,
+            )  # [ref, dotMatch, dotDens, 2, n, h, w]
+            var_total_baseline = pairs.var(axis=(3, -2, -1)).mean(
+                axis=-1
+            )  # [ref, dotMatch, dotDens]
+
+        else:  # dynamic
+            var_total_baseline = deltaLog.var(
+                axis=(-3, -2, -1)
+            )  # [ref, dotMatch, dotDens]
+
+        # cross-check
+        # np.testing.assert_allclose(var_total, var_total_baseline, rtol=1e-4, atol=1e-6)
+
+        return (
+            var_spatial,
+            var_within_disp,
+            var_between_disp,
+            var_total,
+            var_total_baseline,
         )
 
     @torch.inference_mode()
@@ -125,6 +678,7 @@ class PGM(RDSAnalysis):
             128,  # x_start
             384,  # x_end
         ),
+        static: bool = False,
     ):
         """
         Compute some statistics (mean and variance) under both eye references
@@ -166,7 +720,6 @@ class PGM(RDSAnalysis):
                     1 = right reference (-1)
         """
 
-        # model = getattr(analysis.model, "_orig_mod", analysis.model)
         self.model.eval()
         device = next(self.model.parameters()).device
 
@@ -184,8 +737,8 @@ class PGM(RDSAnalysis):
 
         # allocate buffer
         y0, y1, x0, x1 = roi
-        # h_roi = y1 - y0
-        # w_roi = x1 - x0
+        h_roi = y1 - y0
+        w_roi = x1 - x0
         ref_stats = {
             name: np.empty(
                 (2, n_samples),
@@ -193,26 +746,28 @@ class PGM(RDSAnalysis):
             )
             for name in (
                 "roi_mean",
-                "spatial_var",
-                "posterior_near",
-                "posterior_far",
-                "posterior_var",
+                # "spatial_var",
+                # "posterior_var",
             )
         }
-        ref_stats["posterior_roi"] = np.empty(
+        # ref_stats["mu_disp"] = np.empty((2, n_samples, h_roi, w_roi), dtype=np.float32)
+        # ref_stats["posterior_near"] = np.empty(
+        #     (2, n_samples, h_roi, w_roi),
+        #     dtype=np.float32,
+        # )
+        # ref_stats["posterior_far"] = np.empty(
+        #     (2, n_samples, h_roi, w_roi),
+        #     dtype=np.float32,
+        # )
+        ref_stats["deltaLog"] = np.empty((2, n_samples, h_roi, w_roi), dtype=np.float32)
+        ref_stats["posterior_spatial_avg"] = np.empty(
             (2, n_samples, self.model.disp_indices.shape[1]), dtype=np.float32
         )
-        # ref_stats["posterior_near"] = np.empty((2, n_samples), dtype=np.float32)
-        # ref_stats["posterior_far"] = np.empty((2, n_samples), dtype=np.float32)
         labels = np.empty(n_samples, dtype=np.int16)
 
-        # disparity bins: [1, D, 1, 1] buffer, plus 1-D version for masking
-        # disp_indices = self.model.disp_indices  # [1, D, 1, 1]
-        disp_1d = self.model.disp_indices.flatten()  # [D]
-        bins_near = disp_1d > 0
-        bins_far = disp_1d < 0
-
-        y0, y1, x0, x1 = roi
+        disp_indices = self.model.disp_indices.flatten().cpu().numpy()
+        bins_near = disp_indices > 0  # [disp_indices]
+        bins_far = disp_indices < 0
         offset = 0
         tepoch = tqdm(rds_bank, desc="Predicting RDS")
         for img_left, img_right, target_disp in tepoch:
@@ -223,7 +778,7 @@ class PGM(RDSAnalysis):
             B = img_left.shape[0]
             labels[offset : offset + B] = target_disp.cpu().numpy()
 
-            # iterate over left and right references
+            # iterate over left and right eye-references
             for ref_idx, ref_value in enumerate((1, -1)):
 
                 # Preserve physical left/right identity.
@@ -250,60 +805,81 @@ class PGM(RDSAnalysis):
                 # select pixels within ROI, [B, D, H_roi, W_roi]
                 posterior = posterior[:, :, y0:y1, x0:x1].float()
 
-                # average posterior within roi, [B, D]
-                posterior_roi = posterior.mean(dim=(-2, -1))
+                # spatial average posterior within roi (average across pixels) for each disp, [B, D]
+                posterior_spatial_avg = posterior.mean(dim=(-2, -1))
 
                 # Expected disparity map E[Z] = SUM(z * P(Z=z|X)), [B, H_roi, W_roi]
-                mu_roi = (posterior * self.model.disp_indices).sum(dim=1)
-
-                # Posterior variance map within ROI, [B, H_roi, W_roi]
-                posterior_var_roi = (
-                    posterior * (self.model.disp_indices - mu_roi.unsqueeze(1)).square()
-                ).sum(dim=1)
+                mu_disp = (posterior * self.model.disp_indices).sum(dim=1)
 
                 # ROI-mean (spatial-average) disparity for each trial, [B]
-                mean_per_trial = mu_roi.mean(dim=(-2, -1))
+                # this is for computing expected disparity
+                mu_disp_spatial_avg = mu_disp.mean(dim=(-2, -1))
+
+                # Posterior variance map within ROI, [B, H_roi, W_roi]
+                # posterior_var_roi = (
+                #     posterior
+                #     * (self.model.disp_indices - mu_disp_roi.unsqueeze(1)).square()
+                # ).sum(dim=1)
 
                 # Spatial variance within each trial, [B]
-                spatial_per_trial = mu_roi.var(dim=(-2, -1), unbiased=False)
+                # spatial_var = mu_disp_roi.var(dim=(-2, -1), unbiased=False)
 
                 # Mean posterior variance within ROI, [B]
-                posterior_per_trial = posterior_var_roi.mean(dim=(-2, -1))
+                # posterior_per_trial = posterior_var_roi.mean(dim=(-2, -1))
 
                 # For each pixel at (x, y) in each RDS image, find
                 # posterior_near Q(posterior(Z > 0|X, dotMatch, dotDens)) and
                 # posterior_far Q(posterior(Z < 0|X, dotMatch, dotDens)) then
                 # sum the posterior probability over disparity-axis
                 # [B, H_roi, W_roi]
-                # p_near_roi = posterior[:, bins_near].sum(dim=1)
-                # p_far_roi = posterior[:, bins_far].sum(dim=1)
+                posterior_near = posterior[:, bins_near].sum(dim=1)
+                posterior_far = posterior[:, bins_far].sum(dim=1)
 
                 # spatially-averaged within roi, [B]
-                # p_near = p_near_roi.mean(dim=(-2, -1))
-                # p_far = p_far_roi.mean(dim=(-2, -1))
+                # posterior_near_spatial_avg = posterior_near.mean(dim=(-2, -1))
+                # posterior_far_spatial_avg = posterior_far.mean(dim=(-2, -1))
 
-                # # pixelwise log-odds: log_post_near - log_post_far, [B, H_row * W_row]
-                # # this measures how strong the network believes that particular image
-                # # is near
-                # log_odds = torch.log(p_near_roi) - torch.log(p_far_roi)
-                # # spatially average within roi log_odds
+                # pixelwise log-odds: log_post_near - log_post_far, [B, h_roi , w_roi]
+                # this measures how strong the network believes that particular image
+                # is near
+                eps = 1e-7  # limits deltaLog to about ±16
+                deltaLog = (
+                    posterior_near.clamp_min(eps).log_()
+                    - posterior_far.clamp_min(eps).log_()
+                )
+                # spatially average within roi log_odds
                 # lambda_log = log_odds.mean(dim=(-2, -1))  # [B]
 
+                # store to buffer
                 sl = slice(offset, offset + B)
-                ref_stats["roi_mean"][ref_idx, sl] = mean_per_trial.cpu().numpy()
-                ref_stats["spatial_var"][ref_idx, sl] = spatial_per_trial.cpu().numpy()
-                ref_stats["posterior_roi"][ref_idx, sl] = posterior_roi.cpu().numpy()
-                # ref_stats["posterior_near"][ref_idx, sl] = p_near.cpu().numpy()
-                # ref_stats["posterior_far"][ref_idx, sl] = p_far.cpu().numpy()
-                ref_stats["posterior_var"][
+                # ref_stats["mu_disp"][ref_idx, sl] = mu_disp.cpu().numpy()
+                ref_stats["roi_mean"][ref_idx, sl] = mu_disp_spatial_avg.cpu().numpy()
+                ref_stats["posterior_spatial_avg"][
                     ref_idx, sl
-                ] = posterior_per_trial.cpu().numpy()
+                ] = posterior_spatial_avg.cpu().numpy()
+                ref_stats["deltaLog"][ref_idx, sl] = deltaLog.cpu().numpy()
+
+                # ref_stats["posterior_near"][ref_idx, sl] = posterior_near.cpu().numpy()
+                # ref_stats["posterior_far"][ref_idx, sl] = posterior_far.cpu().numpy()
+
+                # ref_stats["posterior_near"][
+                #     ref_idx, sl
+                # ] = posterior_near_spatial_avg.cpu().numpy()
+                # ref_stats["posterior_far"][
+                #     ref_idx, sl
+                # ] = posterior_far_spatial_avg.cpu().numpy()
+
+                # ref_stats["spatial_var"][ref_idx, sl] = spatial_var.cpu().numpy()
+                # ref_stats["posterior_var"][
+                #     ref_idx, sl
+                # ] = posterior_per_trial.cpu().numpy()
                 # ref_stats["lambda_log"][ref_idx, sl] = lambda_log.cpu().numpy()
 
             offset += B
 
         assert offset == n_samples
 
+        # reshaping tensors in ref_stats
         ref_stats = {
             key: values.reshape(2, *condition_shape, *values.shape[2:])
             for key, values in ref_stats.items()
@@ -312,34 +888,79 @@ class PGM(RDSAnalysis):
             *condition_shape
         )  # [dotMatch, dotDens, 2*n_rds_each_disp]
 
-        # save (dict is pickled: load with np.load(path, allow_pickle=True).item())
-        suffix = ".npy"
-        path = Path(self.pgm_dir) / ("ref_stats" + suffix)
-        np.save(path, ref_stats)
+        ## compute total variance based on expected disparity
+        # (
+        #     var_spatial,
+        #     var_within_disp,
+        #     var_between_disp,
+        #     var_total,
+        #     var_total_baseline,
+        # ) = self._compute_variance_based_on_expected_disp(ref_stats, static)
+
+        ## compute total variance based on posterior
+        # (
+        #     var_spatial,
+        #     var_within_disp,
+        #     var_between_disp,
+        #     var_total,
+        #     var_total_baseline,
+        # ) = self._compute_variance_based_on_posterior(ref_stats, static)
+
+        # compute total variance based on deltaLog
+        (
+            var_spatial,
+            var_within_disp,
+            var_between_disp,
+            var_total,
+            var_total_baseline,
+        ) = self._compute_variance_based_on_deltaLog(ref_stats, static)
+
+        # store it to ref_stats buffer
+        ref_stats["var_spatial"] = var_spatial
+        ref_stats["var_within"] = var_within_disp
+        ref_stats["var_between"] = var_between_disp
+        ref_stats["var_total"] = var_total
+        ref_stats["var_total_baseline"] = var_total_baseline
+
+        # save data
+        if static:
+            torch.save(ref_stats, f"{self.pgm_dir}/ref_stats_static.pt")
+        else:
+            torch.save(ref_stats, f"{self.pgm_dir}/ref_stats.pt")
 
         return ref_stats
 
-    def compute_reference_weight(self, ref_stats):
+    def compute_reference_weight(self, ref_stats, static: bool = False):
 
-        n = self.config.n_rds_each_disp
-        # ensure that disparity labels are non-shuffled
-        assert np.all(ref_stats["labels"][..., :n] > 0)
-        assert np.all(ref_stats["labels"][..., n:] < 0)
+        # n = self.config.n_rds_each_disp // 32
+        # n_dotDens = len(self.config.dotDens_list)
 
-        roi_mean = ref_stats[
-            "roi_mean"
-        ]  # [reference, dotMatch, dotDens, 2*n_rds_each_disp]
+        # # ensure that disparity labels are non-shuffled
+        # assert np.all(ref_stats["labels"][..., :n] > 0)
+        # assert np.all(ref_stats["labels"][..., n:] < 0)
 
-        # predicted disparity variance across rds frames n_RDSs (including near and far)
-        # [reference, dotMatch, dotDens]
-        var = roi_mean.var(axis=-1, ddof=1)
+        # get total variance = var_spatial + var_within + var_between
+        var = ref_stats["var_spatial"]
+        # noise variance only, [ref, dotMatch, dotDens]
+        # var = (
+        #     ref_stats["var_between"] + ref_stats["var_spatial"]
+        # )  # if static else ref_stats["var_within"]
+
+        # variance from dot match level [ards, hmrds, crds], # [dotMatch, dotDens]
+        # var_dotMatch = np.vstack(
+        #     [np.ones(n_dotDens), 0.5 * np.ones(n_dotDens), np.zeros(n_dotDens)]
+        # )
 
         # compute weight
         eps = 1e-8
 
-        # Each has shape [RDS type, density]
-        var_left = var[0]  # the variance when using left-eye as the reference
-        var_right = var[1]
+        # Variance across frames (temporal). Each has shape [RDS type, density]
+        var_left = var[
+            0
+        ]  # the variance across frames (time) when using left-eye as the reference (ground truth)
+        var_right = var[
+            1
+        ]  # the variance across frames (time) when using right-eye as the reference (ground truth)
 
         # weight for left-reference
         # [dotMatch, dotDens]
@@ -349,53 +970,35 @@ class PGM(RDSAnalysis):
         # [dotMatch, dotDens]
         w_right = 1.0 - w_left
 
+        # stack both w
         w_ref = np.asarray([w_left, w_right])  # [2, dotMatch, dotDens]
 
         # save
-        suffix = ".npy"
-        path = Path(self.pgm_dir) / ("reference_weight" + suffix)
-        np.save(path, w_ref)
+        if static:
+            torch.save(w_ref, f"{self.pgm_dir}/reference_weight_static.pt")
+        else:
+            torch.save(w_ref, f"{self.pgm_dir}/reference_weight.pt")
 
         return w_ref
 
-    def weighted_posterior(
-        self,
-        posterior: Float[np.ndarray, "ref dotMatch dotDens n_rds disp"],
-        w_ref: Float[np.ndarray, "ref dotMatch dotDens"],
-        disp_indices: Int[np.ndarray, "disp"],
-    ):
-        """
-        weighted-average posterior_near and posterior_far based on eye-reference weights.
+    # def compute_reference_weight(self, ref_stats, static: bool = False):
+    #     n = self.config.n_rds_each_disp
+    #     assert np.all(ref_stats["labels"][..., :n] > 0)
+    #     assert np.all(ref_stats["labels"][..., n:] < 0)
 
-        Args:
-            posterior [ref, dotMatch, dotDens, 2*n_rds_each_disp, disp]: posterior from gcnet
-            w_ref [ref, dotMatch, dotDens]: weights based on eye-reference
-            disp_indices [disp]: np.array([-96, -95, ..., 95])
+    #     signal = ref_stats["var_between"]
+    #     noise = ref_stats["var_spatial"] if static else ref_stats["var_within"]
 
-        Returns:
-            post_weighted [dotMatch, dotDens, 2*n_rds_each_disp, disp]
-            post_near_weighted [dotMatch, dotDens, 2*n_rds_each_disp]
-            post_far_weighted [dotMatch, dotDens, 2*n_rds_each_disp]
-        """
+    #     reliability = signal / (noise + 1e-8)
+    #     denom = reliability.sum(axis=0)
+    #     w_left = np.divide(
+    #         reliability[0], denom, out=np.full_like(denom, 0.5), where=denom > 0
+    #     )
+    #     w_ref = np.stack([w_left, 1.0 - w_left])
 
-        # weighted-sum posterior based on left and right reference
-        post_weighted = np.einsum(
-            "rmd, rmdnp -> mdnp", w_ref, posterior, optimize=True
-        )  # [dotMatch, dotDens, n_rds, disp]
-
-        # get mask for near and far disparities
-        mask_near = disp_indices > 0
-        mask_far = disp_indices < 0
-
-        # get near and far posterior then sum along disparity axis
-        post_near_weighted = post_weighted[:, :, :, mask_near].sum(
-            axis=-1
-        )  # [dotMatch, dotDens, n_rd]
-        post_far_weighted = post_weighted[:, :, :, mask_far].sum(
-            axis=-1
-        )  # [dotMatch, dotDens, n_rds]
-
-        return post_weighted, post_near_weighted, post_far_weighted
+    #     name = "reference_weight_static.pt" if static else "reference_weight.pt"
+    #     torch.save(w_ref, f"{self.pgm_dir}/{name}")
+    #     return w_ref
 
     def compute_expected_disp(
         self, ref_stats, w_ref: Float[np.ndarray, "ref dotMatch dotDens"]
@@ -429,1074 +1032,3 @@ class PGM(RDSAnalysis):
         np.save(path, E_far)
 
         return E_near, E_far
-
-    def compute_deltaLog(self, ref_stats, w_ref):
-
-        # get roi-averaged posterior
-        posterior = ref_stats[
-            "posterior_roi"
-        ]  # [ref, dotMatch, dotDens, 2*n_rds_each_disp, disp]
-
-        # compute weighted-sum of posterior based on reference-weight
-        disp_indices = self.model.disp_indices.flatten().cpu().numpy()
-        post_weighted, post_near_weighted, post_far_weighted = self.weighted_posterior(
-            posterior, w_ref, disp_indices
-        )  # [dotMatch, dotDens, 2*n_rds_each_disp]
-
-        # compute delta log
-        eps = 1e-12
-        deltaLog_odd = np.log(np.maximum(post_near_weighted, eps)) - np.log(
-            np.maximum(post_far_weighted, eps)
-        )  # [dotMatch, dotDens, 2*n_rds_each_disp]
-
-        return deltaLog_odd
-
-    def compute_prob_x1_x2(
-        self,
-        deltaLog_x1: Float[np.ndarray, "n_samples none"],
-        deltaLog_x2: Float[np.ndarray, "none n_samples"],
-        beta: float = -0.75,
-        alpha: float = -2,
-        gamma: float = 0.25,
-    ) -> Float[np.ndarray, "n_samples n_samples"]:
-        """
-        see eq. 1 in Wichmann & Hill 2001:
-        The psychometric function: I. Fitting, sampling, and goodness of fit
-        https://link.springer.com/article/10.3758/BF03194544
-
-        gamma:  lower bound of psychometric function psi.
-            base rate of performance in the absence of a signal.
-            In forced-choice paradigms (n-AFC), this will usually
-                be fixed at the reciprocal of the number of alternatives per trial.
-
-        """
-
-        delta_deltaLog = deltaLog_x1 - deltaLog_x2
-        # psychometric function psi
-        psi = gamma + (1 - gamma) * expit(beta * delta_deltaLog + alpha)
-        # psi = gamma + (1 - gamma - lmbda) * expit(beta * delta_deltaLog + alpha)
-        # psi = expit(beta * delta_deltaLog + alpha)
-
-        return psi
-
-    def simulate_2afc(
-        self, ref_stats, w_ref: Float[np.ndarray, "ref dotMatch dotDens"]
-    ):
-
-        # compute deltaLog, [dotMatch, dotDens, 2*n_rds_each_disp]
-        deltaLog_odd = self.compute_deltaLog(ref_stats, w_ref)
-        disp_labels = ref_stats["labels"]  # [dotMatch, dotDens, 2*n_rds_each_disp]
-
-        n_dotMatch, n_dotDens, _ = deltaLog_odd.shape
-        p_2afc = np.empty((n_dotMatch, n_dotDens), dtype=np.float32)
-        p_2afc_std = np.empty_like(p_2afc)
-        for dm in range(n_dotMatch):
-            for dd in range(n_dotDens):
-
-                idx_near = np.flatnonzero(disp_labels[dm, dd] > 0)
-                idx_far = np.flatnonzero(disp_labels[dm, dd] < 0)
-
-                deltaLog_near = deltaLog_odd[dm, dd, idx_near]  # [n_rds]
-                deltaLog_far = deltaLog_odd[dm, dd, idx_far]  # [n_rds]
-
-                # state 1: x1 = near, x2 = far (x1 is the correct response)
-                # p_correct = self.compute_prob_x1_x2(
-                #     deltaLog_near[:, None], deltaLog_far[None, :]
-                # )  # [n_rds, n_rds]
-                p_correct = self.compute_prob_x1_x2(
-                    deltaLog_near, deltaLog_far
-                )  # [n_rds]
-
-                # use = ~np.eye(len(idx_near), dtype=bool)
-                # p_2afc[dm, dd] = p_correct[use].mean()
-                # p_2afc_std[dm, dd] = p_correct[use].std()
-                p_2afc[dm, dd] = p_correct.mean()
-                p_2afc_std[dm, dd] = p_correct.std()
-
-        # save data
-        suffix = ".npy"
-        path = Path(self.pgm_dir) / ("p_2afc" + suffix)
-        np.save(path, p_2afc)
-        path = Path(self.pgm_dir) / ("p_2afc_std" + suffix)
-        np.save(path, p_2afc_std)
-
-        return p_2afc, p_2afc_std
-
-    def fit_with_psycho(self):
-
-        # load psycho data
-        filename = f"Psychophysics/data/bw23_001/psycho_stat_all_df.pt"
-        data_psycho = torch.load(
-            filename, weights_only=False
-        )  # [dotDens, dotMatch1, sbjID, mean_correct, sem_correct]
-
-    def plot_expected_disp(
-        self,
-        E_near: Float[np.ndarray, "dotMatch dotDens"],
-        E_far: Float[np.ndarray, "dotMatch dotDens"],
-        save_flag: bool = True,
-    ):
-
-        sns.set_theme(context="paper", style="white", font_scale=2, palette="deep")
-
-        figsize = (16, 5)
-        n_row = 1
-        n_col = 2
-        fig, axes = plt.subplots(nrows=n_row, ncols=n_col, figsize=figsize, sharey=True)
-
-        dotDens = np.asarray(self.dotDens_list)
-        rds_names = ["aRDS", "hmRDS", "cRDS"]
-
-        for ax, (condition, values) in zip(
-            axes,
-            [("Near", E_near), ("Far", E_far)],
-        ):
-            for c, name in enumerate(rds_names):
-
-                ax.plot(
-                    dotDens,
-                    values[c],
-                    marker="o",
-                    label=f"{name}",
-                )
-
-            ax.set_xlabel("Dot density")
-            ax.set_title(condition)
-            ax.set_xticks(dotDens)
-            # ax.grid(alpha=0.2)
-
-        axes[0].set_ylabel("Expected disparity of ROI (px)")
-        axes[1].legend(fontsize=8, ncol=2)
-
-        # Hide the right and top spines
-        axes[0].spines["right"].set_visible(False)
-        axes[0].spines["top"].set_visible(False)
-        axes[1].spines["right"].set_visible(False)
-        axes[1].spines["top"].set_visible(False)
-
-        # Only show ticks on the left and bottom spines
-        axes[0].yaxis.set_ticks_position("left")
-        axes[0].xaxis.set_ticks_position("bottom")
-        axes[1].yaxis.set_ticks_position("left")
-        axes[1].xaxis.set_ticks_position("bottom")
-        # axes.tick_params(direction='in', length=4, width=1)
-
-        if save_flag:
-            plt.savefig(
-                f"{self.pgm_plot_dir}/plot_expected_disp.pdf",
-                dpi=600,
-                bbox_inches="tight",
-            )
-
-        # Clear the current axes.
-        # plt.cla()
-        # # Clear the current figure.
-        # plt.clf()
-        # # Closes all the figure windows.
-        # plt.close("all")
-        # plt.close(fig)
-        # gc.collect()
-
-    def plot_expected_disp_seeds(self, save_flag: bool = True):
-        """
-        Plot expected_disp averaged across all seed numbers for a given
-        binocular interaction
-
-        """
-
-        E_near_seeds = np.empty(
-            (
-                len(self.config.seed_to_analyse),
-                len(self.config.dotMatch_list),
-                len(self.config.dotDens_list),
-            ),
-            dtype=np.float32,
-        )
-        E_far_seeds = np.empty(
-            (
-                len(self.config.seed_to_analyse),
-                len(self.config.dotMatch_list),
-                len(self.config.dotDens_list),
-            ),
-            dtype=np.float32,
-        )
-
-        # load expected_disp_near and far all seeds
-        for s, seed in enumerate(self.config.seed_to_analyse):
-
-            # interaction = "sum_diff"
-            if self.binocular_interaction == "default":
-                epoch2load, iter2load = self.config.epoch_iter_to_load_default[s]
-            elif self.binocular_interaction == "bem":
-                epoch2load, iter2load = self.config.epoch_iter_to_load_bem[s]
-            elif self.binocular_interaction == "cmm":
-                epoch2load, iter2load = self.config.epoch_iter_to_load_cmm[s]
-            else:  # sum_diff
-                epoch2load, iter2load = self.config.epoch_iter_to_load_sum_diff[s]
-            # s = 0
-
-            path = Path(self.save_dir, f"experiment_{seed}", f"pgm_iter_{iter2load}")
-            E_near = np.load(f"{path}/expected_disp_near.npy")  # [dotMatch, dotDens]
-            E_far = np.load(f"{path}/expected_disp_far.npy")
-
-            # store to buffer
-            E_near_seeds[s] = E_near
-            E_far_seeds[s] = E_far
-
-        # average across seeds, [dotMatch, dotDens]
-        E_near_mean = E_near_seeds.mean(axis=0)
-        E_far_mean = E_far_seeds.mean(axis=0)
-        E_near_sem = sem(E_near_seeds, axis=0)
-        E_far_sem = sem(E_far_seeds, axis=0)
-
-        # start plotting
-        stim_labels = ["aRDS", "hmRDS", "cRDS"]
-        markersize = 8
-
-        sns.set_theme(context="paper", style="ticks", font_scale=2, palette="deep")
-
-        figsize = (9, 6)
-        n_row = 1
-        n_col = 1
-
-        fig, axes = plt.subplots(
-            nrows=n_row, ncols=n_col, figsize=figsize, sharex=True, sharey=True
-        )
-
-        fig.text(
-            0.5,
-            1.0,
-            f"Expected disparity (interaction: {self.binocular_interaction})",
-            ha="center",
-            fontweight="semibold",
-        )
-        fig.text(-0.05, 0.5, "Expected disp [px]", va="center", rotation=90)
-        fig.text(0.5, -0.04, "Dot density", ha="center")
-
-        fig.tight_layout()
-        plt.subplots_adjust(wspace=0.2, hspace=0.3)
-
-        ## plot E_near
-        colors = ["#6a5acd", "#00CED1", "#333333"]
-        x = np.array(self.dotDens_list)
-        for i in range(len(self.config.dotMatch_list)):
-            y = E_near_mean[i]
-            y_err = E_near_sem[i]
-
-            axes.plot(
-                x,
-                y,
-                lw=2,
-                c=colors[i],
-                ls="-",
-            )
-
-            # plot the marker
-            axes.plot(x, y, "o", markersize=markersize, c=colors[i])
-
-            axes.fill_between(
-                x, y - y_err, y + y_err, color=colors[i], alpha=0.2, lw=0, zorder=2
-            )
-
-        ## plot E_far
-        for i in range(len(self.config.dotMatch_list)):
-            y = E_far_mean[i]
-            y_err = E_far_sem[i]
-
-            axes.plot(
-                x,
-                y,
-                lw=2,
-                c=colors[i],
-                ls="--",
-            )
-
-            # plot the marker
-            axes.plot(x, y, "o", markersize=markersize, c=colors[i])
-
-            axes.fill_between(
-                x, y - y_err, y + y_err, color=colors[i], alpha=0.2, lw=0, zorder=2
-            )
-
-        # plot zero disparity
-        axes.hlines(
-            y=0.0, xmin=0.0, xmax=1.0, colors="red", linestyles="--", linewidth=2
-        )
-
-        x_low = 0.0
-        x_up = 1.05
-        x_step = 0.1
-        y_low = -15.0
-        y_up = 15.5
-        y_step = 5
-
-        axes.set_xticks(np.round(np.arange(x_low, x_up, x_step), 2))
-        axes.set_xticklabels(np.round(np.arange(x_low, x_up, x_step), 2))
-        axes.set_yticks(np.round(np.arange(y_low, y_up, y_step), 2))
-        axes.set_yticklabels(np.round(np.arange(y_low, y_up, y_step), 2))
-
-        axes.set_xlim(x_low, x_up)
-        axes.set_ylim(y_low, y_up)
-
-        ## legend
-        # one legend explaining colour (stimulus) and one explaining line style
-        stim_handles = [
-            Line2D(
-                [0],
-                [0],
-                color=c,
-                lw=3,
-                marker="o",
-                markersize=markersize,
-                markeredgecolor="white",
-                markeredgewidth=1.5,
-            )
-            for c in colors
-        ]
-        style_handles = [
-            Line2D([0], [0], color="gray", lw=2.5, ls="-"),
-            Line2D([0], [0], color="gray", lw=2.5, ls="--"),
-        ]
-
-        leg1 = axes.legend(
-            stim_handles,
-            stim_labels,
-            title="Stimulus",
-            frameon=False,
-            loc="upper left",
-            bbox_to_anchor=(1.02, 1.0),
-            alignment="left",
-        )
-        axes.add_artist(leg1)
-        axes.legend(
-            style_handles,
-            ["Near", "Far"],
-            title="Disparity",
-            frameon=False,
-            loc="upper left",
-            bbox_to_anchor=(1.02, 0.55),
-            alignment="left",
-        )
-
-        # Hide the right and top spines
-        axes.spines["right"].set_visible(False)
-        axes.spines["top"].set_visible(False)
-
-        # Only show ticks on the left and bottom spines
-        axes.yaxis.set_ticks_position("left")
-        axes.xaxis.set_ticks_position("bottom")
-
-        if save_flag == 1:
-            if not os.path.exists(f"{self.save_dir}/plots"):
-                os.mkdir(f"{self.save_dir}/plots")
-            fig.savefig(
-                f"{self.save_dir}/plots/PlotLine_expected_disp_avg_seeds_{self.binocular_interaction}.pdf",
-                dpi=600,
-                bbox_inches="tight",
-            )
-
-    def plot_mean_disp_unweighted(self, ref_stats, save_flag: bool = True):
-
-        n = self.config.n_rds_each_disp
-        # ensure that disparity labels are non-shuffled
-        assert np.all(ref_stats["labels"][..., :n] > 0)
-        assert np.all(ref_stats["labels"][..., n:] < 0)
-        roi_mean = ref_stats["roi_mean"]  # [reference, RDS type, density, trial]
-
-        # average across trials (across n_rds_each_disp)
-        # [reference, dotMatch, dotDens]
-        mean_far = roi_mean[..., :n].mean(axis=-1)
-        mean_near = roi_mean[..., n:].mean(axis=-1)
-
-        sns.set_theme(context="paper", style="white", font_scale=2, palette="deep")
-
-        figsize = (16, 5)
-        n_row = 1
-        n_col = 2
-        fig, axes = plt.subplots(nrows=n_row, ncols=n_col, figsize=figsize, sharey=True)
-
-        dotDens = np.asarray(self.dotDens_list)
-        rds_names = ["aRDS", "hmRDS", "cRDS"]
-
-        for ax, (condition, values) in zip(
-            axes,
-            [("Near", mean_near), ("Far", mean_far)],
-        ):
-            for c, name in enumerate(rds_names):
-
-                ax.plot(
-                    dotDens,
-                    values[0, c],
-                    marker="o",
-                    label=f"{name} - left ref",
-                )
-
-                ax.plot(
-                    dotDens,
-                    values[1, c],
-                    marker="s",
-                    linestyle="--",
-                    label=f"{name} - right ref",
-                )
-
-            ax.set_xlabel("Dot density")
-            ax.set_title(condition)
-            ax.set_xticks(dotDens)
-            # ax.grid(alpha=0.2)
-
-        axes[0].set_ylabel("Across-trial average of ROI mean (px²)")
-        axes[1].legend(fontsize=8, ncol=2)
-
-        # Hide the right and top spines
-        axes[0].spines["right"].set_visible(False)
-        axes[0].spines["top"].set_visible(False)
-        axes[1].spines["right"].set_visible(False)
-        axes[1].spines["top"].set_visible(False)
-
-        # Only show ticks on the left and bottom spines
-        axes[0].yaxis.set_ticks_position("left")
-        axes[0].xaxis.set_ticks_position("bottom")
-        axes[1].yaxis.set_ticks_position("left")
-        axes[1].xaxis.set_ticks_position("bottom")
-        # axes.tick_params(direction='in', length=4, width=1)
-
-        if save_flag:
-            plt.savefig(
-                f"{self.pgm_plot_dir}/plot_mean_disp_unweighted.pdf",
-                dpi=600,
-                bbox_inches="tight",
-            )
-
-        # # Clear the current axes.
-        # plt.cla()
-        # # Clear the current figure.
-        # plt.clf()
-        # # Closes all the figure windows.
-        # plt.close("all")
-        # plt.close(fig)
-        # gc.collect()
-
-    def plot_pred_disp_variance(self, ref_stats, save_flag: bool = True):
-
-        n = self.config.n_rds_each_disp
-        # ensure that disparity labels are non-shuffled
-        assert np.all(ref_stats["labels"][..., :n] > 0)
-        assert np.all(ref_stats["labels"][..., n:] < 0)
-
-        roi_mean = ref_stats["roi_mean"]  # [reference, RDS type, density, trial]
-
-        # variance across trials (across n_rds_each_disp)
-        # [reference, dotMatch, dotDens]
-        var_far = roi_mean[..., :n].var(axis=-1, ddof=1)
-        var_near = roi_mean[..., n:].var(axis=-1, ddof=1)
-
-        sns.set_theme(context="paper", style="white", font_scale=2, palette="deep")
-
-        figsize = (16, 5)
-        n_row = 1
-        n_col = 2
-        fig, axes = plt.subplots(nrows=n_row, ncols=n_col, figsize=figsize, sharey=True)
-
-        dotDens = np.asarray(self.dotDens_list)
-        rds_names = ["aRDS", "hmRDS", "cRDS"]
-
-        for ax, (condition, values) in zip(
-            axes,
-            [("Near", var_near), ("Far", var_far)],
-        ):
-            for c, name in enumerate(rds_names):
-
-                ax.plot(
-                    dotDens,
-                    values[0, c],
-                    marker="o",
-                    label=f"{name} - left ref",
-                )
-
-                ax.plot(
-                    dotDens,
-                    values[1, c],
-                    marker="s",
-                    linestyle="--",
-                    label=f"{name} - right ref",
-                )
-
-            ax.set_xlabel("Dot density")
-            ax.set_title(condition)
-            ax.set_xticks(dotDens)
-            # ax.grid(alpha=0.2)
-
-        axes[0].set_ylabel("Across-trial variance of ROI mean (px²)")
-        axes[1].legend(fontsize=8, ncol=2)
-
-        # Hide the right and top spines
-        axes[0].spines["right"].set_visible(False)
-        axes[0].spines["top"].set_visible(False)
-        axes[1].spines["right"].set_visible(False)
-        axes[1].spines["top"].set_visible(False)
-
-        # Only show ticks on the left and bottom spines
-        axes[0].yaxis.set_ticks_position("left")
-        axes[0].xaxis.set_ticks_position("bottom")
-        axes[1].yaxis.set_ticks_position("left")
-        axes[1].xaxis.set_ticks_position("bottom")
-        # axes.tick_params(direction='in', length=4, width=1)
-
-        if save_flag:
-            plt.savefig(
-                f"{self.pgm_plot_dir}/plot_variance.pdf",
-                dpi=600,
-                bbox_inches="tight",
-            )
-
-        # Clear the current axes.
-        plt.cla()
-        # Clear the current figure.
-        plt.clf()
-        # Closes all the figure windows.
-        plt.close("all")
-        plt.close(fig)
-        gc.collect()
-
-    def plot_reference_weight(
-        self, w_ref: Float[np.ndarray, "ref dotMatch dotDens"], save_flag: bool = True
-    ):
-
-        dotDens = np.asarray(self.dotDens_list)
-        rds_names = ["aRDS", "hmRDS", "cRDS"]
-
-        w_left = w_ref[0]
-        w_right = w_ref[1]
-
-        sns.set_theme(context="paper", style="white", font_scale=2, palette="deep")
-
-        figsize = (16, 5)
-        n_row = 1
-        n_col = 2
-        fig, axes = plt.subplots(nrows=n_row, ncols=n_col, figsize=figsize, sharey=True)
-
-        for ax, (condition, weights) in zip(
-            axes,
-            [
-                ("Left-reference", w_left),
-                ("Right-reference", w_right),
-            ],
-        ):
-            for c, name in enumerate(rds_names):
-                ax.plot(
-                    dotDens,
-                    weights[c],
-                    marker="o",
-                    label=name,
-                )
-
-            ax.axhline(0.5, color="red", linestyle="--")
-
-            ax.set_title(condition)
-            ax.set_xlabel("Dot density")
-            ax.set_ylim(0, 1)
-            # ax.grid(alpha=0.2)
-
-        axes[0].set_ylabel("Monocular weight (left-reference)")
-        axes[1].legend()
-
-        # Hide the right and top spines
-        axes[0].spines["right"].set_visible(False)
-        axes[0].spines["top"].set_visible(False)
-        axes[1].spines["right"].set_visible(False)
-        axes[1].spines["top"].set_visible(False)
-
-        # Only show ticks on the left and bottom spines
-        axes[0].yaxis.set_ticks_position("left")
-        axes[0].xaxis.set_ticks_position("bottom")
-        axes[1].yaxis.set_ticks_position("left")
-        axes[1].xaxis.set_ticks_position("bottom")
-        # axes.tick_params(direction='in', length=4, width=1)
-
-        if save_flag:
-            plt.savefig(
-                f"{self.pgm_plot_dir}/plot_reference_weight.pdf",
-                dpi=600,
-                bbox_inches="tight",
-            )
-
-        # Clear the current axes.
-        plt.cla()
-        # Clear the current figure.
-        plt.clf()
-        # Closes all the figure windows.
-        plt.close("all")
-        plt.close(fig)
-        gc.collect()
-
-    def plot_reference_weights_seeds(self, save_flag: bool = True):
-        """
-        Plot monocular weights averaged across all seed numbers for a given
-        binocular interaction
-
-        """
-
-        w_left_seeds = np.empty(
-            (
-                len(self.config.seed_to_analyse),
-                len(self.config.dotMatch_list),
-                len(self.config.dotDens_list),
-            ),
-            dtype=np.float32,
-        )
-        w_right_seeds = np.empty(
-            (
-                len(self.config.seed_to_analyse),
-                len(self.config.dotMatch_list),
-                len(self.config.dotDens_list),
-            ),
-            dtype=np.float32,
-        )
-
-        # load expected_disp_near and far all seeds
-        for s, seed in enumerate(self.config.seed_to_analyse):
-
-            # interaction = "sum_diff"
-            if self.binocular_interaction == "default":
-                epoch2load, iter2load = self.config.epoch_iter_to_load_default[s]
-            elif self.binocular_interaction == "bem":
-                epoch2load, iter2load = self.config.epoch_iter_to_load_bem[s]
-            elif self.binocular_interaction == "cmm":
-                epoch2load, iter2load = self.config.epoch_iter_to_load_cmm[s]
-            else:  # sum_diff
-                epoch2load, iter2load = self.config.epoch_iter_to_load_sum_diff[s]
-            # s = 0
-
-            # load reference weights
-            path = Path(self.save_dir, f"experiment_{seed}", f"pgm_iter_{iter2load}")
-            w_ref = np.load(f"{path}/reference_weight.npy")  # [2, dotMatch, dotDens]
-
-            # store to buffer
-            w_left_seeds[s] = w_ref[0]
-            w_right_seeds[s] = w_ref[1]
-
-        # average across seeds, [dotMatch, dotDens]
-        w_left_mean = w_left_seeds.mean(axis=0)
-        w_right_mean = w_right_seeds.mean(axis=0)
-        w_left_sem = sem(w_left_seeds, axis=0)
-        w_right_sem = sem(w_right_seeds, axis=0)
-
-        # start plotting
-        stim_labels = ["aRDS", "hmRDS", "cRDS"]
-        markersize = 8
-
-        sns.set_theme(context="paper", style="ticks", font_scale=2, palette="deep")
-
-        figsize = (15, 5)
-        n_row = 1
-        n_col = 2
-
-        fig, axes = plt.subplots(
-            nrows=n_row, ncols=n_col, figsize=figsize, sharex=True, sharey=True
-        )
-
-        fig.text(
-            0.5,
-            1.0,
-            f"Reference weight ({self.model_name}, interaction: {self.binocular_interaction})",
-            ha="center",
-            fontweight="semibold",
-        )
-        fig.text(-0.03, 0.5, "w_ref", va="center", rotation=90)
-        fig.text(0.5, -0.04, "Dot density", ha="center")
-
-        fig.tight_layout()
-        plt.subplots_adjust(wspace=0.2, hspace=0.3)
-
-        ## plot w_left
-        colors = ["#6a5acd", "#00CED1", "#333333"]
-        x = np.array(self.dotDens_list)
-        for i in range(len(self.config.dotMatch_list)):
-            y = w_left_mean[i]
-            y_err = w_left_sem[i]
-
-            axes[0].plot(
-                x,
-                y,
-                lw=2,
-                c=colors[i],
-                ls="-",
-            )
-
-            # plot the marker
-            axes[0].plot(x, y, "o", markersize=markersize, c=colors[i])
-
-            axes[0].fill_between(
-                x, y - y_err, y + y_err, color=colors[i], alpha=0.2, lw=0, zorder=2
-            )
-
-        # plot middle weight
-        axes[0].hlines(
-            y=0.5, xmin=0.0, xmax=1.0, colors="red", linestyles="--", linewidth=2
-        )
-
-        x_low = 0.0
-        x_up = 1.05
-        x_step = 0.1
-        y_low = 0.3
-        y_up = 0.65
-        y_step = 0.1
-
-        axes[0].set_title("Left-reference")
-        axes[0].set_xticks(np.round(np.arange(x_low, x_up, x_step), 2))
-        axes[0].set_xticklabels(np.round(np.arange(x_low, x_up, x_step), 2))
-        axes[0].set_yticks(np.round(np.arange(y_low, y_up, y_step), 2))
-        axes[0].set_yticklabels(np.round(np.arange(y_low, y_up, y_step), 2))
-
-        axes[0].set_xlim(x_low, x_up)
-        axes[0].set_ylim(y_low, y_up)
-
-        # Hide the right and top spines
-        axes[0].spines["right"].set_visible(False)
-        axes[0].spines["top"].set_visible(False)
-
-        # Only show ticks on the left and bottom spines
-        axes[0].yaxis.set_ticks_position("left")
-        axes[0].xaxis.set_ticks_position("bottom")
-
-        ## plot w_right
-        for i in range(len(self.config.dotMatch_list)):
-            y = w_right_mean[i]
-            y_err = w_right_sem[i]
-
-            axes[1].plot(
-                x,
-                y,
-                lw=2,
-                c=colors[i],
-                ls="-",
-            )
-
-            # plot the marker
-            axes[1].plot(x, y, "o", markersize=markersize, c=colors[i])
-
-            axes[1].fill_between(
-                x, y - y_err, y + y_err, color=colors[i], alpha=0.2, lw=0, zorder=2
-            )
-
-        # plot middle weight
-        axes[1].hlines(
-            y=0.5, xmin=0.0, xmax=1.0, colors="red", linestyles="--", linewidth=2
-        )
-
-        axes[1].set_title("Right-reference")
-        axes[1].set_xticks(np.round(np.arange(x_low, x_up, x_step), 2))
-        axes[1].set_xticklabels(np.round(np.arange(x_low, x_up, x_step), 2))
-        axes[1].set_yticks(np.round(np.arange(y_low, y_up, y_step), 2))
-        axes[1].set_yticklabels(np.round(np.arange(y_low, y_up, y_step), 2))
-
-        axes[1].set_xlim(x_low, x_up)
-        axes[1].set_ylim(y_low, y_up)
-
-        # Hide the right and top spines
-        axes[1].spines["right"].set_visible(False)
-        axes[1].spines["top"].set_visible(False)
-
-        # Only show ticks on the left and bottom spines
-        axes[1].yaxis.set_ticks_position("left")
-        axes[1].xaxis.set_ticks_position("bottom")
-
-        ## legend
-        # one legend explaining colour (stimulus) and one explaining line style
-        stim_handles = [
-            Line2D(
-                [0],
-                [0],
-                color=c,
-                lw=3,
-                marker="o",
-                markersize=markersize,
-                markeredgecolor="white",
-                markeredgewidth=1.5,
-            )
-            for c in colors
-        ]
-        leg1 = axes[1].legend(
-            stim_handles,
-            stim_labels,
-            frameon=False,
-            loc="lower right",
-            alignment="left",
-        )
-        axes[1].add_artist(leg1)
-
-        if save_flag == 1:
-            if not os.path.exists(f"{self.save_dir}/plots"):
-                os.mkdir(f"{self.save_dir}/plots")
-            fig.savefig(
-                f"{self.save_dir}/plots/PlotLine_ref_weights_avg_seeds_{self.binocular_interaction}.pdf",
-                dpi=600,
-                bbox_inches="tight",
-            )
-
-    def plotLine_2afc_performance(
-        self,
-        p_2afc: Float[np.ndarray, "dotMatch dotDens"],
-        p_2afc_std: Float[np.ndarray, "dotMatch dotDens"],
-        save_flag: bool = True,
-    ):
-        # start plotting
-        stim_labels = ["aRDS", "hmRDS", "cRDS"]
-        markersize = 8
-
-        sns.set_theme(context="paper", style="ticks", font_scale=2, palette="deep")
-
-        figsize = (9, 6)
-        n_row = 1
-        n_col = 1
-
-        fig, axes = plt.subplots(
-            nrows=n_row, ncols=n_col, figsize=figsize, sharex=True, sharey=True
-        )
-
-        fig.text(
-            0.5,
-            1.0,
-            f"2-AFC performance ({self.model_name}, interaction: {self.binocular_interaction} / seed: {self.seed})",
-            ha="center",
-            fontweight="semibold",
-        )
-        fig.text(-0.05, 0.5, "Prediction accuracy", va="center", rotation=90)
-        fig.text(0.5, -0.04, "Dot density", ha="center")
-
-        fig.tight_layout()
-        plt.subplots_adjust(wspace=0.2, hspace=0.3)
-
-        ## plot 2-AFC
-        colors = ["#6a5acd", "#00CED1", "#333333"]
-        x = np.array(self.dotDens_list)
-        for i in range(len(self.config.dotMatch_list)):
-            y = p_2afc[i]
-            y_err = p_2afc_std[i]
-
-            axes.plot(
-                x,
-                y,
-                lw=2,
-                c=colors[i],
-                ls="-",
-            )
-
-            # plot the marker
-            axes.plot(x, y, "o", markersize=markersize, c=colors[i])
-
-            axes.fill_between(
-                x, y - y_err, y + y_err, color=colors[i], alpha=0.2, lw=0, zorder=2
-            )
-
-        # plot chance level
-        axes.hlines(
-            y=0.5, xmin=0.0, xmax=1.0, colors="red", linestyles="--", linewidth=2
-        )
-
-        x_low = 0.0
-        x_up = 1.05
-        x_step = 0.1
-        y_low = 0.0
-        y_up = 1.05
-        y_step = 0.1
-
-        axes.set_xticks(np.round(np.arange(x_low, x_up, x_step), 2))
-        axes.set_xticklabels(np.round(np.arange(x_low, x_up, x_step), 2))
-        axes.set_yticks(np.round(np.arange(y_low, y_up, y_step), 2))
-        axes.set_yticklabels(np.round(np.arange(y_low, y_up, y_step), 2))
-
-        axes.set_xlim(x_low, x_up)
-        axes.set_ylim(y_low, y_up)
-
-        ## legend
-        # one legend explaining colour (stimulus) and one explaining line style
-        stim_handles = [
-            Line2D(
-                [0],
-                [0],
-                color=c,
-                lw=3,
-                marker="o",
-                markersize=markersize,
-                markeredgecolor="white",
-                markeredgewidth=1.5,
-            )
-            for c in colors
-        ]
-
-        leg1 = axes.legend(
-            stim_handles,
-            stim_labels,
-            title="Stimulus",
-            frameon=False,
-            loc="lower left",
-            alignment="left",
-        )
-        axes.add_artist(leg1)
-
-        # Hide the right and top spines
-        axes.spines["right"].set_visible(False)
-        axes.spines["top"].set_visible(False)
-
-        # Only show ticks on the left and bottom spines
-        axes.yaxis.set_ticks_position("left")
-        axes.xaxis.set_ticks_position("bottom")
-
-        if save_flag == 1:
-            fig.savefig(
-                f"{self.pgm_plot_dir}/PlotLine_2afc_{self.binocular_interaction}_{self.seed}.pdf",
-                dpi=600,
-                bbox_inches="tight",
-            )
-
-    # def plotLine_2afc_performance_seeds(self, save_flag: bool = True):
-    #     """
-    #     Plot 2-AFC performance averaged across all seed numbers for a given
-    #     binocular interaction
-
-    #     """
-
-    #     p_2afc_seeds = np.empty(
-    #         (
-    #             len(self.config.seed_to_analyse),
-    #             len(self.config.dotMatch_list),
-    #             len(self.config.dotDens_list),
-    #         ),
-    #         dtype=np.float32,
-    #     )
-
-    #     # load expected_disp_near and far all seeds
-    #     for s, seed in enumerate(self.config.seed_to_analyse):
-
-    #         # interaction = "sum_diff"
-    #         if self.binocular_interaction == "default":
-    #             epoch2load, iter2load = self.config.epoch_iter_to_load_default[s]
-    #         elif self.binocular_interaction == "bem":
-    #             epoch2load, iter2load = self.config.epoch_iter_to_load_bem[s]
-    #         elif self.binocular_interaction == "cmm":
-    #             epoch2load, iter2load = self.config.epoch_iter_to_load_cmm[s]
-    #         else:  # sum_diff
-    #             epoch2load, iter2load = self.config.epoch_iter_to_load_sum_diff[s]
-    #         # s = 0
-
-    #         path = Path(self.save_dir, f"experiment_{seed}", f"pgm_iter_{iter2load}")
-    #         p_2afc = np.load(f"{path}/p_2afc.npy")  # [dotMatch, dotDens]
-
-    #         # store to buffer
-    #         p_2afc_seeds[s] = p_2afc
-
-    #     # average across seeds, [dotMatch, dotDens]
-    #     p_2afc_mean = p_2afc_seeds.mean(axis=0)
-    #     p_2afc_sem = sem(p_2afc_seeds, axis=0)
-
-    #     # start plotting
-    #     stim_labels = ["aRDS", "hmRDS", "cRDS"]
-    #     markersize = 8
-
-    #     sns.set_theme(context="paper", style="ticks", font_scale=2, palette="deep")
-
-    #     figsize = (9, 6)
-    #     n_row = 1
-    #     n_col = 1
-
-    #     fig, axes = plt.subplots(
-    #         nrows=n_row, ncols=n_col, figsize=figsize, sharex=True, sharey=True
-    #     )
-
-    #     fig.text(
-    #         0.5,
-    #         1.0,
-    #         f"2-AFC performance ({self.model_name}, interaction: {self.binocular_interaction})",
-    #         ha="center",
-    #         fontweight="semibold",
-    #     )
-    #     fig.text(-0.05, 0.5, "Prediction accuracy", va="center", rotation=90)
-    #     fig.text(0.5, -0.04, "Dot density", ha="center")
-
-    #     fig.tight_layout()
-    #     plt.subplots_adjust(wspace=0.2, hspace=0.3)
-
-    #     ## plot E_near
-    #     colors = ["#6a5acd", "#00CED1", "#333333"]
-    #     x = np.array(self.dotDens_list)
-    #     for i in range(len(self.config.dotMatch_list)):
-    #         y = p_2afc_mean[i]
-    #         y_err = p_2afc_sem[i]
-
-    #         axes.plot(
-    #             x,
-    #             y,
-    #             lw=2,
-    #             c=colors[i],
-    #             ls="-",
-    #         )
-
-    #         # plot the marker
-    #         axes.plot(x, y, "o", markersize=markersize, c=colors[i])
-
-    #         axes.fill_between(
-    #             x, y - y_err, y + y_err, color=colors[i], alpha=0.2, lw=0, zorder=2
-    #         )
-
-    #     # plot chance level
-    #     axes.hlines(
-    #         y=0.5, xmin=0.0, xmax=1.0, colors="red", linestyles="--", linewidth=2
-    #     )
-
-    #     x_low = 0.0
-    #     x_up = 1.05
-    #     x_step = 0.1
-    #     y_low = 0.0
-    #     y_up = 1.05
-    #     y_step = 0.1
-
-    #     axes.set_xticks(np.round(np.arange(x_low, x_up, x_step), 2))
-    #     axes.set_xticklabels(np.round(np.arange(x_low, x_up, x_step), 2))
-    #     axes.set_yticks(np.round(np.arange(y_low, y_up, y_step), 2))
-    #     axes.set_yticklabels(np.round(np.arange(y_low, y_up, y_step), 2))
-
-    #     axes.set_xlim(x_low, x_up)
-    #     axes.set_ylim(y_low, y_up)
-
-    #     ## legend
-    #     # one legend explaining colour (stimulus) and one explaining line style
-    #     stim_handles = [
-    #         Line2D(
-    #             [0],
-    #             [0],
-    #             color=c,
-    #             lw=3,
-    #             marker="o",
-    #             markersize=markersize,
-    #             markeredgecolor="white",
-    #             markeredgewidth=1.5,
-    #         )
-    #         for c in colors
-    #     ]
-    #     leg1 = axes.legend(
-    #         stim_handles,
-    #         stim_labels,
-    #         title="Stimulus",
-    #         frameon=False,
-    #         loc="lower left",
-    #         alignment="left",
-    #     )
-    #     axes.add_artist(leg1)
-
-    #     # Hide the right and top spines
-    #     axes.spines["right"].set_visible(False)
-    #     axes.spines["top"].set_visible(False)
-
-    #     # Only show ticks on the left and bottom spines
-    #     axes.yaxis.set_ticks_position("left")
-    #     axes.xaxis.set_ticks_position("bottom")
-
-    #     if save_flag == 1:
-    #         if not os.path.exists(f"{self.save_dir}/plots"):
-    #             os.mkdir(f"{self.save_dir}/plots")
-    #         fig.savefig(
-    #             f"{self.save_dir}/plots/PlotLine_2afc_avg_seeds_{self.binocular_interaction}.pdf",
-    #             dpi=600,
-    #             bbox_inches="tight",
-    #         )
