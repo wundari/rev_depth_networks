@@ -208,6 +208,10 @@ class PsychoPGMPlot(PsychoPGM):
         Plot line pscyho-pgm fit for a single binocular interaction (average across seeds)
         """
 
+        # load p_2afc data
+        for s, seed in enumerate(self.config.seed_to_analyse):
+            path = Path(self.save_dir, f"{seed}")
+
         def model_predict(
             delta: Float[np.ndarray, "n_samples"],
             beta: float,
@@ -269,6 +273,15 @@ class PsychoPGMPlot(PsychoPGM):
             for (dotMatch, dotDens), delta in evidence.items():
 
                 p_correct = model_predict(delta, beta, alpha, gamma)  # [n_rds]
+                # p_correct = self.compute_prob_x1_x2(
+                #     deltaLog_x1=delta,
+                #     deltaLog_x2=0,
+                #     var_beta: float,
+                #     beta: float,
+                #     alpha: float,
+                #     gamma: float,
+                #     lapse: float,
+                # )  # [n_rds]
                 p_2afc_seeds[s, dotMatch, dotDens] = p_correct.mean()
 
         # average across seeds

@@ -32,3 +32,24 @@ psycho_pgm_plot.plotLine_2afc_performance_static_and_dynamic()
 # psycho_pgm_plot.plotBar_psycho_pgm_loss_interactions()
 
 # %%
+import numpy as np
+
+var_noise = psycho_pgm.ref_stats["var_spatial_deltaLog"]
+var_beta = np.einsum("rmd, rmd -> md", psycho_pgm.w_ref, var_noise)
+
+var_noise = psycho_pgm.ref_stats_static["var_spatial_deltaLog"]
+var_beta_static = np.einsum(
+    "rmd, rmd -> md",
+    psycho_pgm.w_ref,
+    var_noise,
+)
+
+var_noise = psycho_pgm.ref_stats["var_between_deltaLog"]
+var_beta = np.einsum("rmd, rmd -> md", psycho_pgm.w_ref, var_noise)
+
+var_noise = psycho_pgm.ref_stats_static["var_between_deltaLog"]
+var_beta_static = np.einsum(
+    "rmd, rmd -> md",
+    psycho_pgm.w_ref,
+    var_noise,
+)

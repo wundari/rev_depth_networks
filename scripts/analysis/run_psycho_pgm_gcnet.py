@@ -22,7 +22,7 @@ p_2afc_static, p_2afc_std_static = psycho_pgm.simulate_2afc(static=True)
 psycho_pgm_plot.plotLine_psycho_pgm_fit()
 psycho_pgm_plot.plotLine_2afc_performance_static_and_dynamic()
 
-# plot p-2afc static and dynamic averaged across seeds
+# plot p-2afc static and dynamic averaged across seeds for a single interaction
 # psycho_pgm_plot.plotLine_2afc_performance_static_and_dynamic_seeds()
 
 # plot fitting all seeds, single interaction
@@ -42,3 +42,34 @@ psycho_pgm_plot.plotLine_2afc_performance_static_and_dynamic()
 
 
 # %%
+# import numpy as np
+
+# var_noise = psycho_pgm.ref_stats["var_spatial_deltaLog"]
+# var_beta = np.einsum("rmd, rmd -> md", psycho_pgm.w_ref, var_noise)
+
+# var_noise = psycho_pgm.ref_stats_static["var_spatial_deltaLog"]
+# var_beta_static = np.einsum(
+#     "rmd, rmd -> md",
+#     psycho_pgm.w_ref,
+#     var_noise,
+# )
+
+# var_noise = psycho_pgm.ref_stats["var_within_deltaLog"]
+# var_beta = np.einsum("rmd, rmd -> md", psycho_pgm.w_ref, var_noise)
+
+# var_noise = psycho_pgm.ref_stats_static["var_within_deltaLog"]
+# var_beta_static = np.einsum(
+#     "rmd, rmd -> md",
+#     psycho_pgm.w_ref,
+#     var_noise,
+# )
+
+# var_noise = psycho_pgm.ref_stats["var_between_deltaLog"]
+# var_beta = np.einsum("rmd, rmd -> md", psycho_pgm.w_ref, var_noise)
+
+# var_noise = psycho_pgm.ref_stats_static["var_between_deltaLog"]
+# var_beta_static = np.einsum(
+#     "rmd, rmd -> md",
+#     psycho_pgm.w_ref,
+#     var_noise,
+# )

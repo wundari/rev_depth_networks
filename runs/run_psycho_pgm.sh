@@ -2,7 +2,10 @@
 set -euo pipefail
 
 python -m scripts.analysis.run_pgm_gcnet
-python -m scripts.analysis.run_pgm_bnn
+# python -m scripts.analysis.run_psycho_pgm_gcnet
+
+# python -m scripts.analysis.run_pgm_bnn
+# python -m scripts.analysis.run_psycho_pgm_bnn
 
 model_name="GCNet"
 config_file="config_gcnet_lr"
@@ -25,6 +28,8 @@ for seed in "${seeds[@]}"; do
     done
 done
 
+
+python -m scripts.analysis.run_pgm_bnn
 
 model_name="BNN"
 config_file="config_bnn"

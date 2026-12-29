@@ -58,10 +58,16 @@ class PsychoPGM(PGM):
         # load activation stats for each eye reference
         # path = Path(self.save_dir, f"experiment_{self.seed}", f"pgm_iter_{iter2load}")
         self.ref_stats = torch.load(f"{self.pgm_dir}/ref_stats.pt", weights_only=False)
+        self.ref_stats_static = torch.load(
+            f"{self.pgm_dir}/ref_stats_static.pt", weights_only=False
+        )
 
         # load reference weights
         self.w_ref = torch.load(
             f"{self.pgm_dir}/reference_weight.pt", weights_only=False
+        )
+        self.w_ref_static = torch.load(
+            f"{self.pgm_dir}/reference_weight_static.pt", weights_only=False
         )
 
         # compute deltaLog, [dotMatch, dotDens, 2*n_rds_each_disp]
@@ -325,6 +331,7 @@ class PsychoPGM(PGM):
         position_bias: float,
         gamma: float,
         lapse: float,
+        dotCorr: Float[np.ndarray, "dotMatch dotDens"],
     ):
         """
         Predict GC-Net 2AFC performance.
@@ -344,7 +351,7 @@ class PsychoPGM(PGM):
 
         p_state = np.full(condition_shape, np.nan)
 
-        for (c, k), diff in evidence.items():
+        for (dm, dd), diff in evidence.items():
 
             # Near presented first
             # p1 = (
@@ -371,13 +378,14 @@ class PsychoPGM(PGM):
             p_correct = self.compute_prob_x1_x2(
                 deltaLog_x1=diff,
                 deltaLog_x2=0.0,
-                var_beta=var[c, k],
+                var_beta=var[dm, dd],
                 beta=beta,
                 alpha=position_bias,
                 gamma=gamma,
                 lapse=lapse,
+                dotCorr=dotCorr[dm, dd],
             )
-            p_state[c, k] = p_correct.mean()
+            p_state[dm, dd] = p_correct.mean()
 
         return p_state
 
@@ -385,6 +393,7 @@ class PsychoPGM(PGM):
         self,
         evidence,
         var: Float[np.ndarray, "dotMatch, dotDens"],
+        dotCorr: Float[np.ndarray, "dotMatch, dotDens"],
         psycho_mean: Float[np.ndarray, "dotMatch dotDens"],
         loss_type: str,
         fit_mask: np.ndarray | None = None,
@@ -430,10 +439,11 @@ class PsychoPGM(PGM):
             position_bias = theta[1]
             gamma = theta[2]
             lapse = theta[3]
+            # kappa = theta[4]
 
             # Predict performance for all conditions
             model_pred = self.predict_psychometric(
-                evidence, var, shape, beta, position_bias, gamma, lapse
+                evidence, var, shape, beta, position_bias, gamma, lapse, dotCorr
             )
 
             loss = loss_fn(
@@ -448,14 +458,15 @@ class PsychoPGM(PGM):
             [beta0, bias0, gamma0, lapse0]
             for beta0 in (-3.0, -1.0, -0.1, 0.1, 1.0, 3.0)
             for bias0 in (-2.0, -0.5, 0.5, 2.0)
-            for gamma0 in (0.0, 0.25, 0.5, 1.0)
-            for lapse0 in (0.0, 0.02, 0.1)
+            for gamma0 in (0.0, 0.25, 0.5)
+            # for lapse0 in (0.0, 0.02, 0.1)
+            for lapse0 in (-0.1, -0.02, 0.0, 0.02, 0.1)
         ]
         bounds = [
             (-5.0, 5.0),  # bound for beta
             (-6.0, 6.0),  # bound for alpha (position_bias)
-            (0.0, 0.5),  # bound for gamma
-            (0.0, 0.5),  # bound for lapse
+            (0.0, 1.0),  # bound for gamma
+            (-0.5, 0.5),  # bound for lapse
         ]
 
         # Multiple initializations
@@ -481,10 +492,11 @@ class PsychoPGM(PGM):
         bias_hat = best.x[1]
         gamma_hat = best.x[2]
         lapse_hat = best.x[3]
+        # kappa_hat = best.x[4]
 
         # Predict all experimental conditions
         model_pred = self.predict_psychometric(
-            evidence, var, shape, beta_hat, bias_hat, gamma_hat, lapse_hat
+            evidence, var, shape, beta_hat, bias_hat, gamma_hat, lapse_hat, dotCorr
         )
 
         # Always report true MSE/RMSE, regardless of optimized loss
@@ -513,10 +525,21 @@ class PsychoPGM(PGM):
         )
 
         # Fit both beta and position_bias magnitude
-        var = self.ref_stats["var_between"].mean(axis=0)  # [dotMatch, dotDens]
+        # var_noise = self.ref_stats["var_spatial_deltaLog"]
+        var_noise = self.ref_stats["var_between_deltaLog"]
+        # weighted variance, [dotMatch, dotDens]
+        var_beta = np.einsum("rmd, rmd -> md", self.w_ref, var_noise, optimize=True)
+
+        # dot correlation
+        n_dotDens = len(self.config.dotDens_list)
+        dotCorr = np.vstack(
+            [np.ones(n_dotDens), np.zeros(n_dotDens), -np.ones(n_dotDens)]
+        )  # [dotMatch, dotDens]
+
         results = self.fit_psychometric(
             evidence=evidence,
-            var=var,
+            var=var_beta,
+            dotCorr=dotCorr,
             loss_type=self.loss_type,
             psycho_mean=self.psycho_mean,
         )
@@ -525,6 +548,7 @@ class PsychoPGM(PGM):
         print(f"Position bias: {results['position_bias']:.6f}")
         print(f"Gamma: {results['gamma']:.6f}")
         print(f"Lapse: {results['lapse']:.6f}")
+        # print(f"kappa: {results['kappa']:.6f}")
         print(f"loss: {results['loss']:.6f}")
         print(f"{self.loss_type}: {results['mse']:.6f}")
         print(f"RMSE: {results['rmse']:.6f}")
@@ -667,6 +691,7 @@ class PsychoPGM(PGM):
         alpha: float,
         gamma: float,
         lapse: float,
+        dotCorr: float,
     ) -> Float[np.ndarray, "n_samples"]:
         """
         see eq. 1 in Wichmann & Hill 2001:
@@ -678,12 +703,16 @@ class PsychoPGM(PGM):
 
         """
 
-        delta_deltaLog = deltaLog_x1 - deltaLog_x2 + 1.0 / np.sqrt(var_beta)
+        # delta_deltaLog = deltaLog_x1 - deltaLog_x2 + 1.0 / np.sqrt(var_beta)
+        delta_deltaLog = deltaLog_x1 - deltaLog_x2 + dotCorr / np.sqrt(var_beta)
         # delta_deltaLog = deltaLog_x1 - deltaLog_x2
 
         # psychometric function psi
-        psi = (gamma + lapse / np.sqrt(var_beta)) + (
-            1 - gamma - lapse / np.sqrt(var_beta)
+        # psi = (gamma + lapse / np.sqrt(var_beta)) + (
+        #     1 - gamma - lapse / np.sqrt(var_beta)
+        # ) * expit(beta * delta_deltaLog + alpha)
+        psi = (gamma + dotCorr * lapse / np.sqrt(var_beta)) + (
+            1 - gamma - dotCorr * lapse / np.sqrt(var_beta)
         ) * expit(beta * delta_deltaLog + alpha)
 
         return psi
@@ -720,13 +749,19 @@ class PsychoPGM(PGM):
         # compute deltaLog, [dotMatch, dotDens, 2*n_rds_each_disp]
         deltaLog_odd = self.compute_deltaLog(ref_stats, w_ref)
         disp_labels = ref_stats["labels"]  # [dotMatch, dotDens, 2*n_rds_each_disp]
-        var_noise = ref_stats["var_spatial"]  # + ref_stats["var_within"]
+        var_noise = ref_stats["var_spatial_deltaLog"]
 
         # weighted variance, [dotMatch, dotDens]
         var_beta = np.einsum("rmd, rmd -> md", w_ref, var_noise, optimize=True)
-        # var_beta = ref_stats["var_spatial"].mean(
+        # var_beta = ref_stats["var_spatial_deltaLog"].mean(
         #     axis=0
         # )  # averaged across eye-reference [dotMatch, dotDens]
+
+        # dot correlation
+        n_dotDens = len(self.config.dotDens_list)
+        dotCorr = np.vstack(
+            [np.ones(n_dotDens), np.zeros(n_dotDens), -np.ones(n_dotDens)]
+        )  # [dotMatch, dotDens]
 
         n_dotMatch, n_dotDens, _ = deltaLog_odd.shape
         p_2afc = np.empty((n_dotMatch, n_dotDens), dtype=np.float32)
@@ -752,6 +787,7 @@ class PsychoPGM(PGM):
                     pos_bias,
                     gamma,
                     lapse,
+                    dotCorr[dm, dd],
                 )  # [n_rds]
 
                 # use = ~np.eye(len(idx_near), dtype=bool)

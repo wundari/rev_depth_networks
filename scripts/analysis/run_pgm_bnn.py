@@ -48,15 +48,11 @@ def main():
             pgm._load_pretrained_model()
             pgm.model.to(pgm.device)
 
-            # compute activation stats for each eye reference (dynamic)
-            ref_stats = pgm.compute_ref_stats(rds_bank)
+            # compute activation stats for each eye reference (static and dynamic)
+            ref_stats, ref_stats_static = pgm.compute_ref_stats(rds_bank)
             # ref_stats = torch.load(
             #     f"{pgm.pgm_dir}/ref_stats.pt", weight_only=False
             # )
-
-            # compute activation stats for each eye reference (static)
-            ref_stats_static = pgm.compute_ref_stats(rds_bank, static=True)
-            # ref_stats_static = torch.load(f"{pgm.pgm_dir}/ref_stats_static.pt", weights_only=False)
 
             # # plot predicted disparity variance
             # pgm_plot.plot_pred_disp_variance(ref_stats)

@@ -9,7 +9,7 @@ class ConfigGCNet(ConfigBase):
 
     model_name: str = "GC_Net_LR"
     binocular_interaction: str = "default"
-    seed: int = 1618
+    seed: int = 11364
 
     # Preserve physical eye identity throughout
     # the dataset/model pipeline.

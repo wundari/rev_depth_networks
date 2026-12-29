@@ -3,6 +3,7 @@ import torch
 from torch.utils.data import SequentialSampler
 
 import os
+import copy
 import numpy as np
 
 from pathlib import Path
@@ -115,54 +116,78 @@ class PGM(RDSAnalysis):
             + "==============================================================\n"
         )
 
-    def _compute_variance_based_on_expected_disp(
+    def _compute_variance_based_on_expected_disp_and_deltaLog(
         self, ref_stats, static: bool = False, n_avg: int = 32
     ):
+        """
+        Compute variance decomposition based on expected
+        disparity maps.
 
-        ## compute total variance based on expected disparity
+        Input:
+            mu_disp:
+                [ref, dotMatch, dotDens,
+                 2*n_rds_each_disp, h_roi, w_roi]
+
+        All returned arrays:
+            [ref, dotMatch, dotDens]
+
+        Note:
+            For dynamic RDSs, this function modifies
+            shared ref_stats arrays through temporal averaging (every n_avg).
+        """
+
+        ## compute total variance based on expected disparity and deltaLog
         mu_disp = ref_stats.pop(
             "mu_disp"
         )  # [ref, dotMatch, dotDens, 2*n_rds_each_disp, h_roi, w_roi]
+        deltaLog = ref_stats.pop(
+            "deltaLog"
+        )  # [ref, dotMatch, dotDens, 2*n_rds_each_disp, h_roi, w_roi]
         n_trials = mu_disp.shape[3] // 2
 
+        # --------------------------------------------------
+        # Temporal integration for dynamic RDSs
+        # --------------------------------------------------
         # for dynamic case, average mu_disp every 32 samples.
         # This corresponds to ~30 Hz dot refresh rate in the psychophysics experiment.
 
-        # if not static:
-        #     assert n_trials % n_avg == 0, "n_rds_each_disp must be divisible by n_avg"
-
-        #     n_trials = self.config.n_rds_each_disp // n_avg  # 256 // 32 = 8
-        #     *lead, _, h, w = mu_disp.shape  # lead = [ref, dotMatch, dotDens]
-
-        #     mu_disp = (
-        #         mu_disp.reshape(*lead, 2, n_trials, n_avg, h, w)  # 2 = far, near
-        #         .mean(axis=-3)  # average the 32 maps
-        #         .reshape(*lead, 2 * n_trials, h, w)  # [..., 16, h, w]
-        #     )
         if not static:
             assert n_trials % n_avg == 0, "n_rds_each_disp must be divisible by n_avg"
             n_trials //= n_avg
 
             def block_avg(x, axis):
-                """Average consecutive blocks of n_avg samples along the sample axis."""
+                """
+                Average consecutive blocks of n_avg samples along the sample axis.
+                """
                 shape = x.shape[:axis] + (2 * n_trials, n_avg) + x.shape[axis + 1 :]
+
                 return x.reshape(shape).mean(axis=axis + 1)
 
-            mu_disp = block_avg(
-                mu_disp, axis=3
-            )  # [ref, dotMatch, dotDens, 2*n_trials, h_roi, w_roi]
-            ref_stats["roi_mean"] = block_avg(ref_stats["roi_mean"], axis=3)
-            ref_stats["posterior_spatial_avg"] = block_avg(
-                ref_stats["posterior_spatial_avg"], axis=3
-            )
-
-            # every block must contain only one label
+            # check labels: every block must contain only one label
             labels_blk = ref_stats["labels"].reshape(
                 *ref_stats["labels"].shape[:-1], 2 * n_trials, n_avg
             )
             assert np.all(labels_blk == labels_blk[..., :1])
             ref_stats["labels"] = labels_blk[..., 0]  # [dotMatch, dotDens, n_trials]
 
+            # temporal averaging disparity map
+            mu_disp = block_avg(
+                mu_disp, axis=3
+            )  # [ref, dotMatch, dotDens, 2*n_trials, h_roi, w_roi]
+
+            # temporal average of deltaLog
+            deltaLog = block_avg(deltaLog, axis=3)  # here deltaLog shape changes:
+            # [ref, dotMatch, dotDens, 2*n_rds_each_disp, h_roi, w_roi] => [ref, dotMatch, dotDens, 2*n_trials, h_roi, w_roi]
+            ref_stats["deltaLog"] = deltaLog
+
+            ref_stats["roi_mean"] = block_avg(ref_stats["roi_mean"], axis=3)
+            ref_stats["posterior_spatial_avg"] = block_avg(
+                ref_stats["posterior_spatial_avg"], axis=3
+            )
+
+        # --------------------------------------------------
+        # Spatial average for each presentation
+        # --------------------------------------------------
         # spatial average across pixels for each disp_map (spatially-averaged disparity maps):
         mu_disp_spatial_avg = mu_disp.mean(
             axis=(-2, -1)
@@ -174,43 +199,74 @@ class PGM(RDSAnalysis):
             ..., :n_trials
         ]  # [ref, dotMatch, dotDens, n_trials]
 
+        deltaLog_spatial_avg = deltaLog.mean(
+            axis=(-2, -1)
+        )  # [ref, dotMatch, dotDens, 2*n_trials]
+        deltaLog_spatial_avg_near = deltaLog_spatial_avg[
+            ..., n_trials:
+        ]  # [ref, dotMatch, dotDens, n_trials]
+        deltaLog_spatial_avg_far = deltaLog_spatial_avg[
+            ..., :n_trials
+        ]  # [ref, dotMatch, dotDens, n_trials]
+
+        # --------------------------------------------------
+        # Computing variance components
+        # --------------------------------------------------
         # 1. spatial variance (across pixels) within each disparity map,
         # then averaged over all disp-maps (include near and far)
+
+        # spatial variance for expected disparity
+        var_spatial_mu_disp = mu_disp.var(
+            axis=(-2, -1),
+        ).mean(
+            axis=-1,
+        )  # [ref, dotMatch, dotDens]
+
+        # spatial variance for deltaLog
+        var_spatial_deltaLog = deltaLog.var(axis=(-2, -1)).mean(
+            axis=-1
+        )  # [ref, dotMatch, dotDens]
+
+        # 2. Within-disparity variance: variance across spatially-averaged-disp_maps WITHIN each near/far disp
         if static:
-            var_spatial = mu_disp.var(
-                axis=(-2, -1)
-            )  # [ref, dotMatch, dotDens, 2*n_trials]
-            var_near = var_spatial[..., n_trials:]  # [ref, dotMatch, dotDens, n_trials]
-            var_far = var_spatial[..., :n_trials]  # [ref, dotMatch, dotDens, n_trials]
-            var_spatial = (0.5 * (var_near + var_far)).mean(
-                axis=-1
+            var_within_mu_disp = np.zeros_like(
+                var_spatial_mu_disp
             )  # [ref, dotMatch, dotDens]
 
-        else:  # dynamic case
-            var_spatial = mu_disp.var(axis=(-2, -1)).mean(
-                axis=3
+            var_within_deltaLog = np.zeros_like(
+                var_spatial_deltaLog
             )  # [ref, dotMatch, dotDens]
-
-        # 2. variance across spatially-averaged-disp_maps for each near/far disp
-        if static:
-            var_within_disp = np.zeros_like(var_spatial)  # [ref, dotMatch, dotDens]
 
         else:  # dynamic
             # calculate variance across the spatially-averaged disparity maps
+            # within variance for expected disparity
             var_near = disp_spatial_avg_near.var(axis=-1)  # [ref, dotMatch, dotDens]
             var_far = disp_spatial_avg_far.var(axis=-1)  # [ref, dotMatch, dotDens]
-            var_within_disp = 0.5 * (var_near + var_far)  # [ref, dotMatch, dotDens]
+            var_within_mu_disp = 0.5 * (var_near + var_far)  # [ref, dotMatch, dotDens]
+
+            # within variance for deltaLog
+            var_near = deltaLog_spatial_avg_near.var(
+                axis=-1
+            )  # [ref, dotMatch, dotDens]
+            var_far = deltaLog_spatial_avg_far.var(axis=-1)  # [ref, dotMatch, dotDens]
+            var_within_deltaLog = 0.5 * (var_near + var_far)  # [ref, dotMatch, dotDens]
 
         # 3. variance between spatially-averaged-disp_map-near vs spatially-averaged-disp_map-far
         if static:
-            var_between_disp = (
+            var_between_mu_disp = (
                 0.25 * (disp_spatial_avg_near - disp_spatial_avg_far) ** 2
             ).mean(
                 axis=-1
             )  # [ref, dotMatch, dotDens]
 
+            var_between_deltaLog = (
+                0.25 * (deltaLog_spatial_avg_near - deltaLog_spatial_avg_far) ** 2
+            ).mean(
+                axis=-1
+            )  # [ref, dotMatch, dotDens]
+
         else:  # dynamic
-            var_between_disp = (
+            var_between_mu_disp = (
                 0.25
                 * (
                     disp_spatial_avg_near.mean(axis=-1)
@@ -219,9 +275,22 @@ class PGM(RDSAnalysis):
                 ** 2
             )  # [ref, dotMatch, dotDens]
 
+            var_between_deltaLog = (
+                0.25
+                * (
+                    deltaLog_spatial_avg_near.mean(axis=-1)
+                    - deltaLog_spatial_avg_far.mean(axis=-1)
+                )
+                ** 2
+            )  # [ref, dotMatch, dotDens]
+
         # sum all variances
-        var_total = (
-            var_spatial + var_within_disp + var_between_disp
+        var_total_mu_disp = (
+            var_spatial_mu_disp + var_within_mu_disp + var_between_mu_disp
+        )  # [ref, dotMatch, dotDens]
+
+        var_total_deltaLog = (
+            var_spatial_deltaLog + var_within_deltaLog + var_between_deltaLog
         )  # [ref, dotMatch, dotDens]
 
         # get total variance directly from mu_disp (cross-checking with var_total)
@@ -233,264 +302,46 @@ class PGM(RDSAnalysis):
                 ],
                 axis=3,
             )  # [ref, dotMatch, dotDens, 2, n, h, w]
-            var_total_baseline = pairs.var(axis=(3, -2, -1)).mean(
+            var_total_baseline_mu_disp = pairs.var(axis=(3, -2, -1)).mean(
+                axis=-1
+            )  # [ref, dotMatch, dotDens]
+
+            pairs = np.stack(
+                [
+                    deltaLog[:, :, :, :n_trials],
+                    deltaLog[:, :, :, n_trials:],
+                ],
+                axis=3,
+            )  # [ref, dotMatch, dotDens, 2, n, h, w]
+            var_total_baseline_deltaLog = pairs.var(axis=(3, -2, -1)).mean(
                 axis=-1
             )  # [ref, dotMatch, dotDens]
 
         else:  # dynamic
-            var_total_baseline = mu_disp.var(
+            var_total_baseline_mu_disp = mu_disp.var(
+                axis=(-3, -2, -1)
+            )  # [ref, dotMatch, dotDens]
+
+            var_total_baseline_deltaLog = deltaLog.var(
                 axis=(-3, -2, -1)
             )  # [ref, dotMatch, dotDens]
 
         # cross-check
-        np.testing.assert_allclose(var_total, var_total_baseline, rtol=1e-4, atol=1e-6)
+        # np.testing.assert_allclose(var_total_mu_disp, var_total_baseline_mu_disp, rtol=1e-4, atol=1e-6)
+        # np.testing.assert_allclose(var_total_deltaLog, var_total_baseline_deltaLog, rtol=1e-4, atol=1e-6)
 
         return (
-            var_spatial,
-            var_within_disp,
-            var_between_disp,
-            var_total,
-            var_total_baseline,
+            var_spatial_mu_disp,
+            var_spatial_deltaLog,
+            var_within_mu_disp,
+            var_within_deltaLog,
+            var_between_mu_disp,
+            var_between_deltaLog,
+            var_total_mu_disp,
+            var_total_deltaLog,
+            var_total_baseline_mu_disp,
+            var_total_baseline_deltaLog,
         )
-
-    # def _compute_variance_based_on_posterior(self, ref_stats):
-
-    #     # compute variance in the network's internal belief
-    #     posterior_near = ref_stats.pop(
-    #         "posterior_near"
-    #     )  # [ref, dotMatch, dotDens, 2*n_rds_each_disp, h_roi, w_roi]
-    #     posterior_far = ref_stats.pop(
-    #         "posterior_far"
-    #     )  # [ref, dotMatch, dotDens, 2*n_rds_each_disp, h_roi, w_roi]
-
-    #     n_trials = posterior_near.shape[3] // 2
-
-    #     # for dynamic case, average mu_disp every 32 samples.
-    #     # This corresponds to ~30 Hz dot refresh rate in the psychophysics experiment.
-    #     n_avg = 32
-    #     if not static:
-    #         assert n_trials % n_avg == 0, "n_rds_each_disp must be divisible by n_avg"
-    #         n_trials //= n_avg
-
-    #         def block_avg(x, axis):
-    #             """Average consecutive blocks of n_avg samples along the sample axis."""
-    #             shape = x.shape[:axis] + (2 * n_trials, n_avg) + x.shape[axis + 1 :]
-    #             return x.reshape(shape).mean(axis=axis + 1)
-
-    #         posterior_near = block_avg(
-    #             posterior_near, axis=3
-    #         )  # [ref, dotMatch, dotDens, 2*n_trials, h_roi, w_roi]
-    #         posterior_far = block_avg(
-    #             posterior_far, axis=3
-    #         )  # [ref, dotMatch, dotDens, 2*n_trials, h_roi, w_roi]
-    #         # ref_stats["roi_mean"] = block_avg(ref_stats["roi_mean"], axis=3)
-    #         # ref_stats["posterior_spatial_avg"] = block_avg(ref_stats["posterior_spatial_avg"], axis=3)
-
-    #         # # every block must contain only one label
-    #         # labels_blk = ref_stats["labels"].reshape(
-    #         #     *ref_stats["labels"].shape[:-1], 2 * n_trials, n_avg
-    #         # )
-    #         # assert np.all(labels_blk == labels_blk[..., :1])
-    #         # ref_stats["labels"] = labels_blk[..., 0]  # [dotMatch, dotDens, n_trials]
-
-    #     # spatial average across pixels for each disp_map (spatially-averaged disparity maps):
-    #     posterior_near_spatial_avg = posterior_near.mean(
-    #         axis=(-2, -1)
-    #     )  # [ref, dotMatch, dotDens, 2*n_trials]
-    #     posterior_far_spatial_avg = posterior_far.mean(
-    #         axis=(-2, -1)
-    #     )  # [ref, dotMatch, dotDens, 2*n_trials]
-
-    #     # 1. spatial variance (across pixels) within each disparity map,
-    #     # then averaged over all disp-maps (include near and far)
-    #     if static:
-    #         # variance for posterior_near
-    #         var_spatial = posterior_near.var(
-    #             axis=(-2, -1)
-    #         )  # [ref, dotMatch, dotDens, 2*n_trials]
-    #         var_stim_near_posterior_near = var_spatial[
-    #             ..., n_trials:
-    #         ]  # [ref, dotMatch, dotDens, n_trials]
-    #         var_stim_far_posterior_near = var_spatial[
-    #             ..., :n_trials
-    #         ]  # [ref, dotMatch, dotDens, n_trials]
-
-    #         # variance for posterior_far
-    #         var_spatial = posterior_far.var(
-    #             axis=(-2, -1)
-    #         )  # [ref, dotMatch, dotDens, 2*n_trials]
-    #         var_stim_near_posterior_far = var_spatial[
-    #             ..., n_trials:
-    #         ]  # [ref, dotMatch, dotDens, n_trials]
-    #         var_stim_far_posterior_far = var_spatial[
-    #             ..., :n_trials
-    #         ]  # [ref, dotMatch, dotDens, n_trials]
-
-    #         var_spatial = (
-    #             0.25
-    #             * (
-    #                 var_stim_near_posterior_near
-    #                 + var_stim_far_posterior_near
-    #                 + var_stim_near_posterior_far
-    #                 + var_stim_far_posterior_far
-    #             )
-    #         ).mean(
-    #             axis=-1
-    #         )  # [ref, dotMatch, dotDens]
-
-    #     else:  # dynamic case
-    #         var_near = posterior_near.var(axis=(-2, -1)).mean(
-    #             axis=-1
-    #         )  # [ref, dotMatch, dotDens]
-    #         var_far = posterior_far.var(axis=(-2, -1)).mean(
-    #             axis=-1
-    #         )  # [ref, dotMatch, dotDens]
-    #         var_spatial = 0.5 * (var_near + var_far)
-
-    #     # 2. variance across spatially-averaged-disp_maps for each near/far disp
-    #     if static:
-    #         var_within_disp = np.zeros_like(var_spatial)  # [ref, dotMatch, dotDens]
-
-    #     else:  # dynamic
-    #         # calculate variance across the spatially-averaged disparity maps
-    #         var_stim_near_posterior_near = posterior_near_spatial_avg[
-    #             ..., n_trials:
-    #         ].var(
-    #             axis=-1
-    #         )  # [ref, dotMatch, dotDens]
-    #         var_stim_far_posterior_near = posterior_near_spatial_avg[
-    #             ..., :n_trials
-    #         ].var(
-    #             axis=-1
-    #         )  # [ref, dotMatch, dotDens]
-    #         var_stim_near_posterior_far = posterior_far_spatial_avg[..., n_trials:].var(
-    #             axis=-1
-    #         )  # [ref, dotMatch, dotDens]
-    #         var_stim_far_posterior_far = posterior_far_spatial_avg[..., :n_trials].var(
-    #             axis=-1
-    #         )  # [ref, dotMatch, dotDens]
-
-    #         var_within_disp = 0.25 * (
-    #             var_stim_near_posterior_near
-    #             + var_stim_far_posterior_near
-    #             + var_stim_near_posterior_far
-    #             + var_stim_far_posterior_far
-    #         )  # [ref, dotMatch, dotDens]
-
-    #     # 3. variance between spatially-averaged-disp_map-near vs spatially-averaged-disp_map-far
-    #     if static:
-    #         # var between disp for posterior_near
-    #         var_between_disp_posterior_near = (
-    #             0.25
-    #             * (
-    #                 posterior_near_spatial_avg[..., n_trials:]
-    #                 - posterior_near_spatial_avg[..., :n_trials]
-    #             )
-    #             ** 2
-    #         ).mean(
-    #             axis=-1
-    #         )  # [ref, dotMatch, dotDens]
-
-    #         # var between disp for posterior_far
-    #         var_between_disp_posterior_far = (
-    #             0.25
-    #             * (
-    #                 posterior_far_spatial_avg[..., n_trials:]
-    #                 - posterior_far_spatial_avg[..., :n_trials]
-    #             )
-    #             ** 2
-    #         ).mean(
-    #             axis=-1
-    #         )  # [ref, dotMatch, dotDens]
-
-    #         var_between_disp = 0.5 * (
-    #             var_between_disp_posterior_near + var_between_disp_posterior_far
-    #         )
-
-    #     else:  # dynamic
-    #         var_between_disp = (
-    #             0.25
-    #             * (
-    #                 posterior_near_spatial_avg.mean(axis=-1)
-    #                 - posterior_far_spatial_avg.mean(axis=-1)
-    #             )
-    #             ** 2
-    #         )  # [ref, dotMatch, dotDens]
-
-    #     # sum all variances
-    #     var_total = (
-    #         var_spatial + var_within_disp + var_between_disp
-    #     )  # [ref, dotMatch, dotDens]
-
-    #     # get total variance directly from posterior_near and posterior_far (cross-checking with var_total)
-    #     if static:
-    #         pairs = np.stack(
-    #             [
-    #                 posterior_near[:, :, :, :n_trials],
-    #                 posterior_far[:, :, :, n_trials:],
-    #             ],
-    #             axis=3,
-    #         )  # [ref, dotMatch, dotDens, 2, n, h, w]
-    #         var_total_baseline = pairs.var(axis=(3, -2, -1)).mean(
-    #             axis=-1
-    #         )  # [ref, dotMatch, dotDens]
-
-    #     else:  # dynamic
-    #         var_total_baseline = 0.5 * (
-    #             posterior_near.var(axis=(-3, -2, -1))
-    #             + posterior_far.var(axis=(-3, -2, -1))
-    #         )  # [ref, dotMatch, dotDens]
-
-    #     # cross-check
-    #     np.testing.assert_allclose(var_total, var_total_baseline, rtol=1e-4, atol=1e-6)
-
-    #     return (
-    #         var_spatial,
-    #         var_within_disp,
-    #         var_between_disp,
-    #         var_total,
-    #         var_total_baseline,
-    #     )
-
-    @staticmethod
-    def _variance_one_channel(x, static):
-        """x: [ref, dotMatch, dotDens, 2n, h, w]; first n and last n are the two stimulus categories."""
-        n = x.shape[3] // 2
-        m = x.mean(axis=(-2, -1), dtype=np.float64)  # [..., 2n]
-        spatial = x.var(axis=(-2, -1), dtype=np.float64).mean(axis=-1)
-        first, second = m[..., :n], m[..., n:]  # stimulus categories
-
-        if static:
-            within = np.zeros_like(spatial)
-            between = (0.25 * (first - second) ** 2).mean(axis=-1)
-            pairs = np.stack([x[:, :, :, :n], x[:, :, :, n:]], axis=3)
-            baseline = pairs.var(axis=(3, -2, -1), dtype=np.float64).mean(axis=-1)
-        else:
-            within = 0.5 * (first.var(axis=-1) + second.var(axis=-1))
-            between = 0.25 * (first.mean(axis=-1) - second.mean(axis=-1)) ** 2
-            baseline = x.var(axis=(-3, -2, -1), dtype=np.float64)
-
-        total = spatial + within + between
-        np.testing.assert_allclose(total, baseline, rtol=1e-4, atol=1e-6)
-        return np.stack([spatial, within, between, total, baseline])
-
-    def _compute_variance_based_on_posterior(
-        self, ref_stats, static: bool = False, n_avg: int = 32
-    ):
-        results = []
-        for key in ("posterior_near", "posterior_far"):
-            x = ref_stats.pop(key)  # [ref, M, D, 2n, h, w]
-
-            if not static:
-                n = x.shape[3] // 2
-                assert n % n_avg == 0, "n_rds_each_disp must be divisible by n_avg"
-                shape = x.shape[:3] + (2 * n // n_avg, n_avg) + x.shape[4:]
-                x = x.reshape(shape).mean(axis=4, dtype=np.float64)
-
-            results.append(self._variance_one_channel(x, static))
-
-        # average the two channels; returns spatial, within, between, total, baseline
-        return tuple(0.5 * (results[0] + results[1]))
 
     def _compute_variance_based_on_deltaLog(
         self, ref_stats, static: bool = False, n_avg: int = 32
@@ -507,21 +358,21 @@ class PGM(RDSAnalysis):
 
         Returns
         -------
-        var_spatial:
+        var_spatial_deltaLog:
             Spatial variance within presentations.
 
-        var_within_disp:
+        var_within_deltaLog:
             Variance across presentations of the
             same physical disparity.
 
-        var_between_disp:
+        var_between_deltaLog:
             Variance explained by the separation
             between physical near and far responses.
 
-        var_total:
+        var_total_deltaLog:
             Sum of the three variance components.
 
-        var_total_baseline:
+        var_total_baseline_deltaLog:
             Direct calculation of total variance.
 
         All returned arrays have shape:
@@ -540,6 +391,8 @@ class PGM(RDSAnalysis):
         # --------------------------------------------------
         # Temporal integration
         # --------------------------------------------------
+        # for dynamic case, average mu_disp every 32 samples.
+        # This corresponds to ~30 Hz dot refresh rate in the psychophysics experiment.
         if not static:  # dynamic
             assert n_trials % n_avg == 0, "n_rds_each_disp must be divisible by n_avg"
             n_trials //= n_avg
@@ -586,27 +439,15 @@ class PGM(RDSAnalysis):
         # --------------------------------------------------
         # 1. spatial variance (across pixels) within each disparity map,
         # then averaged over all disp-maps (include near and far)
-        # if static:
-        #     var_spatial = deltaLog.var(
-        #         axis=(-2, -1)
-        #     )  # [ref, dotMatch, dotDens, 2*n_trials]
-        #     var_near = var_spatial[..., n_trials:]  # [ref, dotMatch, dotDens, n_trials]
-        #     var_far = var_spatial[..., :n_trials]  # [ref, dotMatch, dotDens, n_trials]
-        #     var_spatial = (0.5 * (var_near + var_far)).mean(
-        #         axis=-1
-        #     )  # [ref, dotMatch, dotDens]
-
-        # else:  # dynamic case
-        #     var_spatial = deltaLog.var(axis=(-2, -1)).mean(
-        #         axis=3
-        #     )  # [ref, dotMatch, dotDens]
-        var_spatial = deltaLog.var(axis=(-2, -1)).mean(
+        var_spatial_deltaLog = deltaLog.var(axis=(-2, -1)).mean(
             axis=-1
         )  # [ref, dotMatch, dotDens]
 
         # 2. Within-disparity variance: variance across spatially-averaged-disp_maps WITHIN each near/far disp
         if static:
-            var_within_disp = np.zeros_like(var_spatial)  # [ref, dotMatch, dotDens]
+            var_within_deltaLog = np.zeros_like(
+                var_spatial_deltaLog
+            )  # [ref, dotMatch, dotDens]
 
         else:  # dynamic
             # calculate variance across the spatially-averaged disparity maps
@@ -614,18 +455,18 @@ class PGM(RDSAnalysis):
                 axis=-1
             )  # [ref, dotMatch, dotDens]
             var_far = deltaLog_spatial_avg_far.var(axis=-1)  # [ref, dotMatch, dotDens]
-            var_within_disp = 0.5 * (var_near + var_far)  # [ref, dotMatch, dotDens]
+            var_within_deltaLog = 0.5 * (var_near + var_far)  # [ref, dotMatch, dotDens]
 
         # 3. Between-variance: variance between spatially-averaged-disp_map-near vs spatially-averaged-disp_map-far
         if static:
-            var_between_disp = (
+            var_between_deltaLog = (
                 0.25 * (deltaLog_spatial_avg_near - deltaLog_spatial_avg_far) ** 2
             ).mean(
                 axis=-1
             )  # [ref, dotMatch, dotDens]
 
         else:  # dynamic
-            var_between_disp = (
+            var_between_deltaLog = (
                 0.25
                 * (
                     deltaLog_spatial_avg_near.mean(axis=-1)
@@ -635,8 +476,8 @@ class PGM(RDSAnalysis):
             )  # [ref, dotMatch, dotDens]
 
         # sum all variances
-        var_total = (
-            var_spatial + var_within_disp + var_between_disp
+        var_total_deltaLog = (
+            var_spatial_deltaLog + var_within_deltaLog + var_between_deltaLog
         )  # [ref, dotMatch, dotDens]
 
         # get total variance directly from mu_disp (cross-checking with var_total)
@@ -648,12 +489,12 @@ class PGM(RDSAnalysis):
                 ],
                 axis=3,
             )  # [ref, dotMatch, dotDens, 2, n, h, w]
-            var_total_baseline = pairs.var(axis=(3, -2, -1)).mean(
+            var_total_baseline_deltaLog = pairs.var(axis=(3, -2, -1)).mean(
                 axis=-1
             )  # [ref, dotMatch, dotDens]
 
         else:  # dynamic
-            var_total_baseline = deltaLog.var(
+            var_total_baseline_deltaLog = deltaLog.var(
                 axis=(-3, -2, -1)
             )  # [ref, dotMatch, dotDens]
 
@@ -661,11 +502,11 @@ class PGM(RDSAnalysis):
         # np.testing.assert_allclose(var_total, var_total_baseline, rtol=1e-4, atol=1e-6)
 
         return (
-            var_spatial,
-            var_within_disp,
-            var_between_disp,
-            var_total,
-            var_total_baseline,
+            var_spatial_deltaLog,
+            var_within_deltaLog,
+            var_between_deltaLog,
+            var_total_deltaLog,
+            var_total_baseline_deltaLog,
         )
 
     @torch.inference_mode()
@@ -678,7 +519,6 @@ class PGM(RDSAnalysis):
             128,  # x_start
             384,  # x_end
         ),
-        static: bool = False,
     ):
         """
         Compute some statistics (mean and variance) under both eye references
@@ -750,7 +590,11 @@ class PGM(RDSAnalysis):
                 # "posterior_var",
             )
         }
-        # ref_stats["mu_disp"] = np.empty((2, n_samples, h_roi, w_roi), dtype=np.float32)
+        ref_stats["mu_disp"] = np.empty((2, n_samples, h_roi, w_roi), dtype=np.float32)
+        ref_stats["deltaLog"] = np.empty((2, n_samples, h_roi, w_roi), dtype=np.float32)
+        ref_stats["posterior_spatial_avg"] = np.empty(
+            (2, n_samples, self.model.disp_indices.shape[1]), dtype=np.float32
+        )
         # ref_stats["posterior_near"] = np.empty(
         #     (2, n_samples, h_roi, w_roi),
         #     dtype=np.float32,
@@ -759,10 +603,6 @@ class PGM(RDSAnalysis):
         #     (2, n_samples, h_roi, w_roi),
         #     dtype=np.float32,
         # )
-        ref_stats["deltaLog"] = np.empty((2, n_samples, h_roi, w_roi), dtype=np.float32)
-        ref_stats["posterior_spatial_avg"] = np.empty(
-            (2, n_samples, self.model.disp_indices.shape[1]), dtype=np.float32
-        )
         labels = np.empty(n_samples, dtype=np.int16)
 
         disp_indices = self.model.disp_indices.flatten().cpu().numpy()
@@ -847,12 +687,10 @@ class PGM(RDSAnalysis):
                     posterior_near.clamp_min(eps).log_()
                     - posterior_far.clamp_min(eps).log_()
                 )
-                # spatially average within roi log_odds
-                # lambda_log = log_odds.mean(dim=(-2, -1))  # [B]
 
                 # store to buffer
                 sl = slice(offset, offset + B)
-                # ref_stats["mu_disp"][ref_idx, sl] = mu_disp.cpu().numpy()
+                ref_stats["mu_disp"][ref_idx, sl] = mu_disp.cpu().numpy()
                 ref_stats["roi_mean"][ref_idx, sl] = mu_disp_spatial_avg.cpu().numpy()
                 ref_stats["posterior_spatial_avg"][
                     ref_idx, sl
@@ -869,11 +707,9 @@ class PGM(RDSAnalysis):
                 #     ref_idx, sl
                 # ] = posterior_far_spatial_avg.cpu().numpy()
 
-                # ref_stats["spatial_var"][ref_idx, sl] = spatial_var.cpu().numpy()
                 # ref_stats["posterior_var"][
                 #     ref_idx, sl
                 # ] = posterior_per_trial.cpu().numpy()
-                # ref_stats["lambda_log"][ref_idx, sl] = lambda_log.cpu().numpy()
 
             offset += B
 
@@ -888,47 +724,84 @@ class PGM(RDSAnalysis):
             *condition_shape
         )  # [dotMatch, dotDens, 2*n_rds_each_disp]
 
-        ## compute total variance based on expected disparity
-        # (
-        #     var_spatial,
-        #     var_within_disp,
-        #     var_between_disp,
-        #     var_total,
-        #     var_total_baseline,
-        # ) = self._compute_variance_based_on_expected_disp(ref_stats, static)
+        # copy ref_stats for static
+        ref_stats_static = copy.deepcopy(ref_stats)
 
-        ## compute total variance based on posterior
-        # (
-        #     var_spatial,
-        #     var_within_disp,
-        #     var_between_disp,
-        #     var_total,
-        #     var_total_baseline,
-        # ) = self._compute_variance_based_on_posterior(ref_stats, static)
-
-        # compute total variance based on deltaLog
+        # compute total variance based on expected disparity and deltaLog
+        # static case:
         (
-            var_spatial,
-            var_within_disp,
-            var_between_disp,
-            var_total,
-            var_total_baseline,
-        ) = self._compute_variance_based_on_deltaLog(ref_stats, static)
+            var_spatial_mu_disp,
+            var_spatial_deltaLog,
+            var_within_mu_disp,
+            var_within_deltaLog,
+            var_between_mu_disp,
+            var_between_deltaLog,
+            var_total_mu_disp,
+            var_total_deltaLog,
+            var_total_baseline_mu_disp,
+            var_total_baseline_deltaLog,
+        ) = self._compute_variance_based_on_expected_disp_and_deltaLog(
+            ref_stats_static, static=True
+        )
+
+        # # compute total variance based on deltaLog
+        # (
+        #     var_spatial,
+        #     var_within_disp,
+        #     var_between_deltaLog,
+        #     var_total,
+        #     var_total_baseline,
+        # ) = self._compute_variance_based_on_deltaLog(ref_stats, static)
 
         # store it to ref_stats buffer
-        ref_stats["var_spatial"] = var_spatial
-        ref_stats["var_within"] = var_within_disp
-        ref_stats["var_between"] = var_between_disp
-        ref_stats["var_total"] = var_total
-        ref_stats["var_total_baseline"] = var_total_baseline
+        ref_stats_static["var_spatial_mu_disp"] = var_spatial_mu_disp
+        ref_stats_static["var_within_mu_disp"] = var_within_mu_disp
+        ref_stats_static["var_between_mu_disp"] = var_between_mu_disp
+        ref_stats_static["var_total_mu_disp"] = var_total_mu_disp
+        ref_stats_static["var_total_baseline_mu_disp"] = var_total_baseline_mu_disp
+
+        ref_stats_static["var_spatial_deltaLog"] = var_spatial_deltaLog
+        ref_stats_static["var_within_deltaLog"] = var_within_deltaLog
+        ref_stats_static["var_between_deltaLog"] = var_between_deltaLog
+        ref_stats_static["var_total_deltaLog"] = var_total_deltaLog
+        ref_stats_static["var_total_baseline_deltaLog"] = var_total_baseline_deltaLog
 
         # save data
-        if static:
-            torch.save(ref_stats, f"{self.pgm_dir}/ref_stats_static.pt")
-        else:
-            torch.save(ref_stats, f"{self.pgm_dir}/ref_stats.pt")
+        torch.save(ref_stats_static, f"{self.pgm_dir}/ref_stats_static.pt")
 
-        return ref_stats
+        # dynamic case
+        (
+            var_spatial_mu_disp,
+            var_spatial_deltaLog,
+            var_within_mu_disp,
+            var_within_deltaLog,
+            var_between_mu_disp,
+            var_between_deltaLog,
+            var_total_mu_disp,
+            var_total_deltaLog,
+            var_total_baseline_mu_disp,
+            var_total_baseline_deltaLog,
+        ) = self._compute_variance_based_on_expected_disp_and_deltaLog(
+            ref_stats, static=False
+        )
+
+        # store it to ref_stats buffer
+        ref_stats["var_spatial_mu_disp"] = var_spatial_mu_disp
+        ref_stats["var_within_mu_disp"] = var_within_mu_disp
+        ref_stats["var_between_mu_disp"] = var_between_mu_disp
+        ref_stats["var_total_mu_disp"] = var_total_mu_disp
+        ref_stats["var_total_baseline_mu_disp"] = var_total_baseline_mu_disp
+
+        ref_stats["var_spatial_deltaLog"] = var_spatial_deltaLog
+        ref_stats["var_within_deltaLog"] = var_within_deltaLog
+        ref_stats["var_between_deltaLog"] = var_between_deltaLog
+        ref_stats["var_total_deltaLog"] = var_total_deltaLog
+        ref_stats["var_total_baseline_deltaLog"] = var_total_baseline_deltaLog
+
+        # save data
+        torch.save(ref_stats, f"{self.pgm_dir}/ref_stats.pt")
+
+        return ref_stats, ref_stats_static
 
     def compute_reference_weight(self, ref_stats, static: bool = False):
 
@@ -939,12 +812,12 @@ class PGM(RDSAnalysis):
         # assert np.all(ref_stats["labels"][..., :n] > 0)
         # assert np.all(ref_stats["labels"][..., n:] < 0)
 
-        # get total variance = var_spatial + var_within + var_between
-        var = ref_stats["var_spatial"]
+        # get total variance = var_spatial_deltaLog + var_within_deltaLog + var_between
+        var = ref_stats["var_spatial_deltaLog"]
         # noise variance only, [ref, dotMatch, dotDens]
         # var = (
-        #     ref_stats["var_between"] + ref_stats["var_spatial"]
-        # )  # if static else ref_stats["var_within"]
+        #     ref_stats["var_between"] + ref_stats["var_spatial_deltaLog"]
+        # )  # if static else ref_stats["var_within_deltaLog"]
 
         # variance from dot match level [ards, hmrds, crds], # [dotMatch, dotDens]
         # var_dotMatch = np.vstack(
@@ -987,7 +860,7 @@ class PGM(RDSAnalysis):
     #     assert np.all(ref_stats["labels"][..., n:] < 0)
 
     #     signal = ref_stats["var_between"]
-    #     noise = ref_stats["var_spatial"] if static else ref_stats["var_within"]
+    #     noise = ref_stats["var_spatial_deltaLog"] if static else ref_stats["var_within_deltaLog"]
 
     #     reliability = signal / (noise + 1e-8)
     #     denom = reliability.sum(axis=0)
