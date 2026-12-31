@@ -533,7 +533,7 @@ class PsychoPGM(PGM):
         # dot correlation
         n_dotDens = len(self.config.dotDens_list)
         dotCorr = np.vstack(
-            [np.ones(n_dotDens), np.zeros(n_dotDens), -np.ones(n_dotDens)]
+            [-np.ones(n_dotDens), np.zeros(n_dotDens), np.ones(n_dotDens)]
         )  # [dotMatch, dotDens]
 
         results = self.fit_psychometric(
@@ -704,15 +704,15 @@ class PsychoPGM(PGM):
         """
 
         # delta_deltaLog = deltaLog_x1 - deltaLog_x2 + 1.0 / np.sqrt(var_beta)
-        delta_deltaLog = deltaLog_x1 - deltaLog_x2 + dotCorr / np.sqrt(var_beta)
+        delta_deltaLog = deltaLog_x1 - deltaLog_x2 - dotCorr / np.sqrt(var_beta)
         # delta_deltaLog = deltaLog_x1 - deltaLog_x2
 
         # psychometric function psi
         # psi = (gamma + lapse / np.sqrt(var_beta)) + (
         #     1 - gamma - lapse / np.sqrt(var_beta)
         # ) * expit(beta * delta_deltaLog + alpha)
-        psi = (gamma + dotCorr * lapse / np.sqrt(var_beta)) + (
-            1 - gamma - dotCorr * lapse / np.sqrt(var_beta)
+        psi = (gamma - dotCorr * lapse / np.sqrt(var_beta)) + (
+            1 - gamma + dotCorr * lapse / np.sqrt(var_beta)
         ) * expit(beta * delta_deltaLog + alpha)
 
         return psi
@@ -750,6 +750,7 @@ class PsychoPGM(PGM):
         deltaLog_odd = self.compute_deltaLog(ref_stats, w_ref)
         disp_labels = ref_stats["labels"]  # [dotMatch, dotDens, 2*n_rds_each_disp]
         var_noise = ref_stats["var_spatial_deltaLog"]
+        # var_noise = self.ref_stats["var_between_deltaLog"]
 
         # weighted variance, [dotMatch, dotDens]
         var_beta = np.einsum("rmd, rmd -> md", w_ref, var_noise, optimize=True)
@@ -760,7 +761,7 @@ class PsychoPGM(PGM):
         # dot correlation
         n_dotDens = len(self.config.dotDens_list)
         dotCorr = np.vstack(
-            [np.ones(n_dotDens), np.zeros(n_dotDens), -np.ones(n_dotDens)]
+            [-np.ones(n_dotDens), np.zeros(n_dotDens), np.ones(n_dotDens)]
         )  # [dotMatch, dotDens]
 
         n_dotMatch, n_dotDens, _ = deltaLog_odd.shape

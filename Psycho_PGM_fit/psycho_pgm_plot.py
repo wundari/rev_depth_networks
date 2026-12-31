@@ -208,38 +208,20 @@ class PsychoPGMPlot(PsychoPGM):
         Plot line pscyho-pgm fit for a single binocular interaction (average across seeds)
         """
 
+        # allocate buffer for p_2afc
+        p_2afc_seeds = np.empty(
+            (
+                len(self.config.seed_to_analyse),
+                len(self.config.dotMatch_list),
+                len(self.config.dotDens_list),
+            ),
+            dtype=np.float32,
+        )
+        p_2afc_static_seeds = np.empty_like(p_2afc_seeds)
+
         # load p_2afc data
         for s, seed in enumerate(self.config.seed_to_analyse):
-            path = Path(self.save_dir, f"{seed}")
 
-        def model_predict(
-            delta: Float[np.ndarray, "n_samples"],
-            beta: float,
-            alpha: float,
-            gamma: float,
-        ) -> Float[np.ndarray, "n_samples"]:
-            """
-            see eq. 1 in Wichmann & Hill 2001:
-            The psychometric function: I. Fitting, sampling, and goodness of fit
-            https://link.springer.com/article/10.3758/BF03194544
-
-            gamma:  lower bound of psychometric function psi.
-                base rate of performance in the absence of a signal.
-
-            """
-
-            psi = gamma + (1 - gamma) * expit(beta * delta + alpha)
-
-            return psi
-
-        n_dotMatch = len(self.config.dotMatch_list)
-        n_dotDens = len(self.config.dotDens_list)
-        p_2afc_seeds = np.empty(
-            (len(self.config.seed_to_analyse), n_dotMatch, n_dotDens), np.float32
-        )
-        for s, seed in enumerate(self.config.seed_to_analyse):
-
-            # interaction = "sum_diff"
             if self.binocular_interaction == "default":
                 epoch2load, iter2load = self.config.epoch_iter_to_load_default[s]
             elif self.binocular_interaction == "bem":
@@ -248,41 +230,18 @@ class PsychoPGMPlot(PsychoPGM):
                 epoch2load, iter2load = self.config.epoch_iter_to_load_cmm[s]
             else:  # sum_diff
                 epoch2load, iter2load = self.config.epoch_iter_to_load_sum_diff[s]
-            # s = 0
 
-            # udpate network configuration and directory addresses
-            self.update_network_config(
-                self.binocular_interaction, seed, epoch2load, iter2load
-            )
+            path = Path(self.save_dir, f"experiment_{seed}", f"psycho_pgm_{iter2load}")
+            p_2afc = torch.load(
+                f"{path}/p_2afc.pt", weights_only=False
+            )  # [dotMatch, dotDens]
+            p_2afc_static = torch.load(
+                f"{path}/p_2afc_static.pt", weights_only=False
+            )  # [dotMatch, dotDens]
 
-            # update data
-            self._load_data()
-
-            # compute model prediction
-            evidence = self.compute_pairwise_evidence(
-                self.deltaLog_odd, self.disp_labels
-            )
-
-            # load fitting results data
-            results = torch.load(
-                f"{self.psycho_pgm_dir}/psycho_pgm_fit.pt", weights_only=False
-            )
-            beta = results["beta"]
-            alpha = results["position_bias"]
-            gamma = results["gamma"]
-            for (dotMatch, dotDens), delta in evidence.items():
-
-                p_correct = model_predict(delta, beta, alpha, gamma)  # [n_rds]
-                # p_correct = self.compute_prob_x1_x2(
-                #     deltaLog_x1=delta,
-                #     deltaLog_x2=0,
-                #     var_beta: float,
-                #     beta: float,
-                #     alpha: float,
-                #     gamma: float,
-                #     lapse: float,
-                # )  # [n_rds]
-                p_2afc_seeds[s, dotMatch, dotDens] = p_correct.mean()
+            # store to buffer
+            p_2afc_seeds[s] = p_2afc
+            p_2afc_static_seeds[s] = p_2afc_static
 
         # average across seeds
         p_2afc_mean = p_2afc_seeds.mean(axis=0)  # [dotMatch, dotDens]
@@ -599,7 +558,7 @@ class PsychoPGMPlot(PsychoPGM):
 
         # Set y-axis
         y_low = 0.0
-        y_up = 0.011
+        y_up = 0.0081
         y_step = 0.002
         axes.set_yticks(np.arange(y_low, y_up, y_step))
         axes.set_ylim(y_low, y_up)
@@ -647,6 +606,11 @@ class PsychoPGMPlot(PsychoPGM):
         loss_mean_gcnet_all = torch.load(filename, weights_only=False)
         filename = f"{self.save_dir}/../bino_interaction_group/psycho_pgm_loss_sem_all_interactions.pt"
         loss_sem_gcnet_all = torch.load(filename, weights_only=False)
+
+        # filename = f"{psycho_pgm_plot.save_dir}/../bino_interaction_group/psycho_pgm_loss_mean_all_interactions.pt"
+        # loss_mean_gcnet_all = torch.load(filename, weights_only=False)
+        # filename = f"{psycho_pgm_plot.save_dir}/../bino_interaction_group/psycho_pgm_loss_sem_all_interactions.pt"
+        # loss_sem_gcnet_all = torch.load(filename, weights_only=False)
 
         # BNN
         bnn_dir = os.path.join(
@@ -904,9 +868,16 @@ class PsychoPGMPlot(PsychoPGM):
             palette="deep",
         )
 
-        fig, axes = plt.subplots(
-            figsize=(12, 8),
+        fig, axes = plt.subplots(figsize=(8, 10), nrows=2, ncols=1)
+        fig.text(
+            0.5,
+            1.0,
+            "Psycho-PGM fitting loss",
+            ha="center",
+            fontweight="semibold",
         )
+        fig.text(-0.04, 0.5, "Mean squared error", va="center", rotation=90)
+        fig.text(0.5, -0.04, "Binocular interaction", ha="center")
 
         color_corr = "#4169E1"
         color_uncorr = "#C71585"
@@ -919,47 +890,35 @@ class PsychoPGMPlot(PsychoPGM):
         ]
 
         # Gap between the two constraint groups
-        x = np.array([0, 1, 2.5, 3.5])
-
-        bar_width = 0.34
-        offsets = {
-            "BNN": -0.2,
-            "GC-Net": 0.2,
-        }
-        linestyles = {
-            "BNN": "--",
-            "GC-Net": "-",
-        }
+        bar_width = 0.2
+        x = np.array([0, bar_width, 0.5 + bar_width, 0.5 + 2 * bar_width])
 
         plot_df = loss_df.set_index(["network", "interaction"])
 
         # ==============================================
         # Plot transparent bars
         # ==============================================
-        y_max = 0.011
+        y_max = 0.0081
         y_scale = max(y_max, 1e-8)
 
-        for i, interaction in enumerate(interactions):
-
-            color = colors[i]
-            for network in ["BNN", "GC-Net"]:
+        for n, network in enumerate(["BNN", "GC-Net"]):
+            for i, interaction in enumerate(interactions):
 
                 row = plot_df.loc[(network, interaction)]
+                color = colors[i]
 
                 mean = row["mean_mse"]
                 sem = row["sem_mse"]
 
-                x_pos = x[i] + offsets[network]
-
-                axes.bar(
+                x_pos = x[i]
+                axes[n].bar(
                     x_pos,
                     height=mean,
                     yerr=sem,
                     width=bar_width,
-                    facecolor="none",
+                    facecolor=(color, 0.1),
                     edgecolor=color,
                     linewidth=2.5,
-                    linestyle=linestyles[network],
                     capsize=5,
                     error_kw={
                         "ecolor": color,
@@ -977,7 +936,7 @@ class PsychoPGMPlot(PsychoPGM):
                         if best_is_significantly_lowest
                         else "Lowest mean"
                     )
-                    axes.text(
+                    axes[n].text(
                         x_pos,
                         mean + sem + 0.04 * y_scale,
                         annotation,
@@ -988,37 +947,34 @@ class PsychoPGMPlot(PsychoPGM):
                         color=color,
                     )
 
-        # ==============================================
-        # Set axes
-        # ==============================================
-        axes.set_xticks(x)
-        axes.set_xticklabels(labels)
+            # ==============================================
+            # Set axes
+            # ==============================================
+            axes[n].set_xticks(x)
+            axes[n].set_xticklabels(labels, rotation=45)
 
-        axes.set_xlim(
-            x.min() - 0.65,
-            x.max() + 0.65,
-        )
-        axes.set_ylim(
-            0,
-            y_max,
-        )
+            axes[n].set_xlim(
+                x.min() - 0.25,
+                x.max() + 0.25,
+            )
+            axes[n].set_ylim(
+                0,
+                y_max,
+            )
 
-        axes.set_xlabel("Binocular interaction")
-        axes.set_ylabel("Mean squared error")
-        axes.set_title(
-            "Psycho-PGM fitting loss",
-            fontweight="semibold",
-            pad=15,
-        )
+            axes[n].set_title(
+                network,
+                fontweight="semibold",
+                pad=15,
+            )
 
-        # Separation between constraint groups
-        axes.axvline(
-            x=1.75,
-            linestyle=":",
-            color="gray",
-            linewidth=1,
-            alpha=0.5,
-        )
+            # Hide the right and top spines
+            axes[n].spines["right"].set_visible(False)
+            axes[n].spines["top"].set_visible(False)
+
+            # Only show ticks on the left and bottom spines
+            axes[n].yaxis.set_ticks_position("left")
+            axes[n].xaxis.set_ticks_position("bottom")
 
         # ==============================================
         # Custom legend
@@ -1038,36 +994,14 @@ class PsychoPGMPlot(PsychoPGM):
             ),
         ]
 
-        network_handles = [
-            Patch(
-                facecolor="none",
-                edgecolor="#333333",
-                linewidth=2.5,
-                linestyle="--",
-                label="BNN",
-            ),
-            Patch(
-                facecolor="none",
-                edgecolor="#333333",
-                linewidth=2.5,
-                linestyle="-",
-                label="GC-Net",
-            ),
-        ]
-
         # Place legend outside the plot
-        axes.legend(
-            handles=constraint_handles + network_handles,
+        plt.legend(
+            handles=constraint_handles,
             loc="upper left",
             bbox_to_anchor=(1.02, 1.0),
             frameon=False,
             fontsize=13,
         )
-
-        sns.despine(ax=axes)
-
-        axes.yaxis.set_ticks_position("left")
-        axes.xaxis.set_ticks_position("bottom")
 
         fig.tight_layout()
 
@@ -1334,6 +1268,7 @@ class PsychoPGMPlot(PsychoPGM):
         save_flag: bool = True,
     ):
 
+        # allocate buffer for p_2afc
         p_2afc_seeds = np.empty(
             (
                 len(self.config.seed_to_analyse),
@@ -1569,153 +1504,244 @@ class PsychoPGMPlot(PsychoPGM):
                 bbox_inches="tight",
             )
 
-    # def plotLine_2afc_performance_seeds(self, save_flag: bool = True):
-    #     """
-    #     Plot 2-AFC performance averaged across all seed numbers for a given
-    #     binocular interaction
+    def plotLine_variance_seeds(
+        self,
+        var_type: str = "spatial",
+        var_base: str = "deltaLog",
+        save_flag: bool = True,
+    ):
+        """
 
-    #     """
+        Args:
+            var_type (str, optional): types of variance:
+                choose one in ["spatial", "between", "within", "total"]. Defaults to "spatial".
+            var_base (str, optional): types of data used for computing the variance.
+                ["deltaLog", "mu_disp"]. Defaults to "deltaLog".
+                "deltaLog": variance data obtained from (log_posterior_near - log_posterior_far)
+                "mu_disp": variance data  obtained from expected disparity
+            save_flag (bool, optional): status flag for saving. Defaults to True.
+        """
 
-    #     p_2afc_seeds = np.empty(
-    #         (
-    #             len(self.config.seed_to_analyse),
-    #             len(self.config.dotMatch_list),
-    #             len(self.config.dotDens_list),
-    #         ),
-    #         dtype=np.float32,
-    #     )
+        # allocate buffer for variance
+        var_seeds = np.empty(
+            (
+                len(self.config.seed_to_analyse),
+                2,  # eye-reference [left, right]
+                len(self.config.dotMatch_list),
+                len(self.config.dotDens_list),
+            ),
+            dtype=np.float32,
+        )
+        var_static_seeds = np.empty_like(var_seeds)
+        var_weighted_seeds = np.empty(
+            (
+                len(self.config.seed_to_analyse),
+                len(self.config.dotMatch_list),
+                len(self.config.dotDens_list),
+            ),
+            dtype=np.float32,
+        )
+        var_weighted_static_seeds = np.empty_like(var_weighted_seeds)
 
-    #     # load expected_disp_near and far all seeds
-    #     for s, seed in enumerate(self.config.seed_to_analyse):
+        # lodd ref_stats
+        for s, seed in enumerate(self.config.seed_to_analyse):
 
-    #         # interaction = "sum_diff"
-    #         if self.binocular_interaction == "default":
-    #             epoch2load, iter2load = self.config.epoch_iter_to_load_default[s]
-    #         elif self.binocular_interaction == "bem":
-    #             epoch2load, iter2load = self.config.epoch_iter_to_load_bem[s]
-    #         elif self.binocular_interaction == "cmm":
-    #             epoch2load, iter2load = self.config.epoch_iter_to_load_cmm[s]
-    #         else:  # sum_diff
-    #             epoch2load, iter2load = self.config.epoch_iter_to_load_sum_diff[s]
-    #         # s = 0
+            if self.binocular_interaction == "default":
+                epoch2load, iter2load = self.config.epoch_iter_to_load_default[s]
+            elif self.binocular_interaction == "bem":
+                epoch2load, iter2load = self.config.epoch_iter_to_load_bem[s]
+            elif self.binocular_interaction == "cmm":
+                epoch2load, iter2load = self.config.epoch_iter_to_load_cmm[s]
+            else:  # sum_diff
+                epoch2load, iter2load = self.config.epoch_iter_to_load_sum_diff[s]
 
-    #         path = Path(self.save_dir, f"experiment_{seed}", f"pgm_iter_{iter2load}")
-    #         p_2afc = np.load(f"{path}/p_2afc.npy")  # [dotMatch, dotDens]
+            path = Path(self.save_dir, f"experiment_{seed}", f"pgm_iter_{iter2load}")
+            ref_stats = torch.load(f"{path}/ref_stats.pt", weights_only=False)
+            ref_stats_static = torch.load(
+                f"{path}/ref_stats_static.pt", weights_only=False
+            )
+            w_ref = torch.load(f"{path}/reference_weight.pt", weights_only=False)
 
-    #         # store to buffer
-    #         p_2afc_seeds[s] = p_2afc
+            # store to buffer
+            var_temporal = ref_stats[f"var_{var_type}_{var_base}"]
+            var_static = ref_stats_static[f"var_{var_type}_{var_base}"]
+            var_seeds[s] = var_temporal
+            var_static_seeds[s] = var_static
 
-    #     # average across seeds, [dotMatch, dotDens]
-    #     p_2afc_mean = p_2afc_seeds.mean(axis=0)
-    #     p_2afc_sem = sem(p_2afc_seeds, axis=0)
+            # weighted variance
+            var_weighted = np.einsum(
+                "rmd, rmd -> md", w_ref, var_temporal
+            )  # [dotMatch, dotDens]
+            var_weighted_static = np.einsum(
+                "rmd, rmd -> md", w_ref, var_static
+            )  # [dotMatch, dotDens]
 
-    #     # start plotting
-    #     stim_labels = ["aRDS", "hmRDS", "cRDS"]
-    #     markersize = 8
+            # store to buffer
+            var_weighted_seeds[s] = var_weighted
+            var_weighted_static_seeds[s] = var_weighted_static
 
-    #     sns.set_theme(context="paper", style="ticks", font_scale=2, palette="deep")
+        # average across seeds
+        var_mean = var_seeds.mean(axis=0)  # [ref, dotMatch, dotDens]
+        var_sem = sem(var_seeds, axis=0)  # [ref, dotMatch, dotDens]
+        var_static_mean = var_static_seeds.mean(axis=0)  # [ref, dotMatch, dotDens]
+        var_static_sem = sem(var_static_seeds, axis=0)  # [ref, dotMatch, dotDens]
+        var_weighted_mean = var_weighted_seeds.mean(axis=0)  # [dotMatch, dotDens]
+        var_weighted_sem = sem(var_weighted_seeds, axis=0)  # [dotMatch, dotDens]
+        var_weighted_static_mean = var_weighted_static_seeds.mean(
+            axis=0
+        )  # [dotMatch, dotDens]
+        var_weighted_static_sem = sem(
+            var_weighted_static_seeds, axis=0
+        )  # [dotMatch, dotDens]
 
-    #     figsize = (9, 6)
-    #     n_row = 1
-    #     n_col = 1
+        var_dynamic = [
+            var_mean[0],
+            var_mean[1],
+            var_weighted_mean,
+        ]  # [left, right, weighted]
+        var_dynamic_sem = [
+            var_sem[0],
+            var_sem[1],
+            var_weighted_sem,
+        ]  # [left, right, weighted]
+        var_static = [
+            var_static_mean[0],
+            var_static_mean[1],
+            var_weighted_static_mean,
+        ]  # [left, right, weighted]
+        var_static_sem = [
+            var_static_sem[0],
+            var_static_sem[1],
+            var_weighted_static_sem,
+        ]  # [left, right, weighted]
+        var_all = [var_dynamic, var_static]
+        var_sem_all = [var_dynamic_sem, var_static_sem]
 
-    #     fig, axes = plt.subplots(
-    #         nrows=n_row, ncols=n_col, figsize=figsize, sharex=True, sharey=True
-    #     )
+        # start plotting
+        sns.set_theme(context="paper", style="ticks", font_scale=2, palette="deep")
 
-    #     fig.text(
-    #         0.5,
-    #         1.0,
-    #         f"2-AFC performance ({self.model_name}, interaction: {self.binocular_interaction})",
-    #         ha="center",
-    #         fontweight="semibold",
-    #     )
-    #     fig.text(-0.05, 0.5, "Prediction accuracy", va="center", rotation=90)
-    #     fig.text(0.5, -0.04, "Dot density", ha="center")
+        figsize = (24, 12)
+        n_row = 2
+        n_col = 3
+        fig, axes = plt.subplots(
+            nrows=n_row, ncols=n_col, figsize=figsize, sharex=True, sharey=True
+        )
 
-    #     fig.tight_layout()
-    #     plt.subplots_adjust(wspace=0.2, hspace=0.3)
+        fig.text(
+            0.5,
+            1.05,
+            f"Weighted {var_type}-variance based on {var_base} ({self.model_name}, interaction: {self.binocular_interaction} / all seeds)",
+            ha="center",
+            fontweight="semibold",
+        )
+        fig.text(-0.03, 0.5, "Variance", va="center", rotation=90)
+        fig.text(0.5, -0.04, "Dot density", ha="center")
 
-    #     ## plot E_near
-    #     colors = ["#6a5acd", "#00CED1", "#333333"]
-    #     x = np.array(self.dotDens_list)
-    #     for i in range(len(self.config.dotMatch_list)):
-    #         y = p_2afc_mean[i]
-    #         y_err = p_2afc_sem[i]
+        fig.tight_layout()
+        plt.subplots_adjust(wspace=0.2, hspace=0.3)
 
-    #         axes.plot(
-    #             x,
-    #             y,
-    #             lw=2,
-    #             c=colors[i],
-    #             ls="-",
-    #         )
+        ## plot 2-AFC from the model
+        stim_labels = ["aRDS", "hmRDS", "cRDS"]
+        temporal_labels = [
+            "Dynamic-left",
+            "Dynamic-right",
+            "Dynamic-weighted",
+            "Static-left",
+            "Static-right",
+            "Static-weighted",
+        ]
+        markersize = 8
+        x_low = 0.0
+        x_up = 1.05
+        x_step = 0.1
+        # y_low = 0.0
+        # y_up = 1225
+        # y_step = 200
+        colors = ["#6a5acd", "#00CED1", "#333333"]
 
-    #         # plot the marker
-    #         axes.plot(x, y, "o", markersize=markersize, c=colors[i])
+        x = np.array(self.dotDens_list)
+        count = 0
+        for t, var_temporal in enumerate(var_all):
+            for tt, var in enumerate(var_temporal):
+                for i in range(len(self.config.dotMatch_list)):
 
-    #         axes.fill_between(
-    #             x, y - y_err, y + y_err, color=colors[i], alpha=0.2, lw=0, zorder=2
-    #         )
+                    # dynamic
+                    y = var[i]
+                    y_err = var_sem_all[t][tt][i]
+                    axes[t][tt].plot(
+                        x,
+                        y,
+                        lw=2,
+                        c=colors[i],
+                        ls="-",
+                    )
+                    # plot the marker
+                    axes[t][tt].plot(x, y, "o", markersize=markersize, c=colors[i])
+                    axes[t][tt].fill_between(
+                        x,
+                        y - y_err,
+                        y + y_err,
+                        color=colors[i],
+                        alpha=0.2,
+                        lw=0,
+                        zorder=2,
+                    )
 
-    #     # plot chance level
-    #     axes.hlines(
-    #         y=0.5, xmin=0.0, xmax=1.0, colors="red", linestyles="--", linewidth=2
-    #     )
+                    # set title
+                    axes[t][tt].set_title(temporal_labels[count], fontweight="semibold")
 
-    #     x_low = 0.0
-    #     x_up = 1.05
-    #     x_step = 0.1
-    #     y_low = 0.0
-    #     y_up = 1.05
-    #     y_step = 0.1
+                    axes[t][tt].set_xticks(np.round(np.arange(x_low, x_up, x_step), 2))
+                    axes[t][tt].set_xticklabels(
+                        np.round(np.arange(x_low, x_up, x_step), 2)
+                    )
+                    # axes[v].set_yticks(np.round(np.arange(y_low, y_up, y_step), 2))
+                    # axes[v].set_yticklabels(np.round(np.arange(y_low, y_up, y_step), 2))
 
-    #     axes.set_xticks(np.round(np.arange(x_low, x_up, x_step), 2))
-    #     axes.set_xticklabels(np.round(np.arange(x_low, x_up, x_step), 2))
-    #     axes.set_yticks(np.round(np.arange(y_low, y_up, y_step), 2))
-    #     axes.set_yticklabels(np.round(np.arange(y_low, y_up, y_step), 2))
+                    axes[t][tt].set_xlim(x_low, x_up)
+                    # axes[v][tt].set_ylim(y_low - 25, y_up)
 
-    #     axes.set_xlim(x_low, x_up)
-    #     axes.set_ylim(y_low, y_up)
+                    # Hide the right and top spines
+                    axes[t][tt].spines["right"].set_visible(False)
+                    axes[t][tt].spines["top"].set_visible(False)
 
-    #     ## legend
-    #     # one legend explaining colour (stimulus) and one explaining line style
-    #     stim_handles = [
-    #         Line2D(
-    #             [0],
-    #             [0],
-    #             color=c,
-    #             lw=3,
-    #             marker="o",
-    #             markersize=markersize,
-    #             markeredgecolor="white",
-    #             markeredgewidth=1.5,
-    #         )
-    #         for c in colors
-    #     ]
-    #     leg1 = axes.legend(
-    #         stim_handles,
-    #         stim_labels,
-    #         title="Stimulus",
-    #         frameon=False,
-    #         loc="lower left",
-    #         alignment="left",
-    #     )
-    #     axes.add_artist(leg1)
+                    # Only show ticks on the left and bottom spines
+                    axes[t][tt].yaxis.set_ticks_position("left")
+                    axes[t][tt].xaxis.set_ticks_position("bottom")
 
-    #     # Hide the right and top spines
-    #     axes.spines["right"].set_visible(False)
-    #     axes.spines["top"].set_visible(False)
+                count += 1
 
-    #     # Only show ticks on the left and bottom spines
-    #     axes.yaxis.set_ticks_position("left")
-    #     axes.xaxis.set_ticks_position("bottom")
+        ## legend
+        # one legend explaining colour (stimulus) and one explaining line style
+        # Legend for RDS types
+        stim_handles = [
+            Line2D(
+                [0],
+                [0],
+                color=c,
+                lw=3,
+                linestyle="-",
+                label=label,
+            )
+            for c, label in zip(colors, stim_labels)
+        ]
 
-    #     if save_flag == 1:
-    #         if not os.path.exists(f"{self.save_dir}/plots"):
-    #             os.mkdir(f"{self.save_dir}/plots")
-    #         fig.savefig(
-    #             f"{self.save_dir}/plots/PlotLine_2afc_avg_seeds_{self.binocular_interaction}.pdf",
-    #             dpi=600,
-    #             bbox_inches="tight",
-    #         )
+        # RDS type legend
+        leg1 = axes[0][0].legend(
+            handles=stim_handles,
+            title="RDS type",
+            loc="upper left",
+            # bbox_to_anchor=(1.02, 1.0),
+            frameon=False,
+            alignment="left",
+            borderaxespad=0,
+        )
+        axes[0][0].add_artist(leg1)
+        # # Reserve space for legends
+        # fig.subplots_adjust(right=0.75)
+
+        if save_flag:
+            fig.savefig(
+                f"{self.save_dir}/plots/PlotLine_variance_{var_type}_base_{var_base}_{self.binocular_interaction}_seeds.pdf",
+                dpi=600,
+                bbox_inches="tight",
+            )

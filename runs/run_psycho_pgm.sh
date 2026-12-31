@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-python -m scripts.analysis.run_pgm_gcnet
+# python -m scripts.analysis.run_pgm_gcnet
 # python -m scripts.analysis.run_psycho_pgm_gcnet
 
 # python -m scripts.analysis.run_pgm_bnn
@@ -29,7 +29,7 @@ for seed in "${seeds[@]}"; do
 done
 
 
-python -m scripts.analysis.run_pgm_bnn
+# python -m scripts.analysis.run_pgm_bnn
 
 model_name="BNN"
 config_file="config_bnn"
